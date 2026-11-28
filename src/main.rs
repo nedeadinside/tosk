@@ -1,7 +1,6 @@
 mod agent;
 mod config;
 mod llm;
-mod repl;
 mod session;
 mod tools;
 
