@@ -223,7 +223,9 @@ mod tests {
         let info = core_types::SessionInfo {
             id: core_id(),
             workspace: "/home/user/project".into(),
+            title: None,
             created_at: 1700000000,
+            updated_at: 1700000000,
         };
         assert_eq!(
             session_info(info),

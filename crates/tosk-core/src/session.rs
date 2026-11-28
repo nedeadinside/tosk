@@ -14,13 +14,31 @@ use crate::types::{Message, SessionId, SessionInfo, ToolSpec};
 
 const READER_CONNECTIONS: u32 = 4;
 
+const TITLE_CHARS: usize = 100;
+
 const SCHEMA: [&str; 3] = [
-    "CREATE TABLE IF NOT EXISTS sessions (id TEXT PRIMARY KEY, workspace TEXT NOT NULL, created_at INTEGER NOT NULL)",
+    "CREATE TABLE IF NOT EXISTS sessions (id TEXT PRIMARY KEY, workspace TEXT NOT NULL, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL)",
     "CREATE TABLE IF NOT EXISTS messages (id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT NOT NULL REFERENCES sessions(id), kind TEXT NOT NULL, body TEXT NOT NULL)",
     "CREATE INDEX IF NOT EXISTS messages_session_id ON messages (session_id, id)",
 ];
 
-const INSERT_SESSION: &str = "INSERT INTO sessions (id, workspace, created_at) VALUES (?, ?, ?)";
+const SCHEMA_VERSION: i64 = 1;
+
+const SELECT_SESSIONS_TABLE: &str =
+    "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'sessions'";
+
+const SELECT_UPDATED_AT_COLUMN: &str =
+    "SELECT COUNT(*) FROM pragma_table_info('sessions') WHERE name = 'updated_at'";
+
+const ADD_UPDATED_AT: [&str; 2] = [
+    "ALTER TABLE sessions ADD COLUMN updated_at INTEGER NOT NULL DEFAULT 0",
+    "UPDATE sessions SET updated_at = created_at",
+];
+
+const INSERT_SESSION: &str =
+    "INSERT INTO sessions (id, workspace, created_at, updated_at) VALUES (?, ?, ?, ?)";
+
+const UPDATE_SESSION_TIME: &str = "UPDATE sessions SET updated_at = ? WHERE id = ?";
 
 const SELECT_WORKSPACE: &str = "SELECT workspace FROM sessions WHERE id = ?";
 
@@ -30,7 +48,7 @@ const SELECT_HISTORY: &str = "SELECT body FROM messages WHERE session_id = ? AND
 
 const SELECT_MESSAGES: &str = "SELECT body FROM messages WHERE session_id = ? ORDER BY id";
 
-const SELECT_SESSIONS: &str = "SELECT s.id, s.workspace, s.created_at FROM sessions s LEFT JOIN (SELECT session_id, MAX(id) AS last_id FROM messages GROUP BY session_id) m ON m.session_id = s.id ORDER BY m.last_id IS NULL, m.last_id DESC, s.created_at DESC, s.id";
+const SELECT_SESSIONS: &str = "SELECT s.id, s.workspace, (SELECT json_extract(body, '$.text') FROM messages WHERE session_id = s.id AND kind = 'user' ORDER BY id LIMIT 1), s.created_at, s.updated_at FROM sessions s LEFT JOIN (SELECT session_id, MAX(id) AS last_id FROM messages GROUP BY session_id) m ON m.session_id = s.id ORDER BY m.last_id IS NULL, m.last_id DESC, s.created_at DESC, s.id";
 
 #[derive(Debug)]
 pub struct SessionStore {
@@ -75,9 +93,7 @@ impl SessionStore {
             .max_connections(1)
             .connect_with(options.clone())
             .await?;
-        for statement in SCHEMA {
-            sqlx::query(statement).execute(&writer).await?;
-        }
+        migrate(&writer).await?;
         let reader = SqlitePoolOptions::new()
             .max_connections(READER_CONNECTIONS)
             .connect_with(options)
@@ -106,13 +122,11 @@ impl SessionStore {
             return Err(SessionError::InvalidWorkspace);
         }
         let path = workspace.to_str().ok_or(SessionError::InvalidWorkspace)?;
-        let created_at = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
-            .unwrap_or(0);
+        let created_at = now();
         sqlx::query(INSERT_SESSION)
             .bind(id.to_string())
             .bind(path)
+            .bind(created_at)
             .bind(created_at)
             .execute(&self.writer)
             .await?;
@@ -152,18 +166,20 @@ impl SessionStore {
     ///
     /// - returns: `SessionInfo` list or `SessionError`.
     pub async fn list(&self) -> Result<Vec<SessionInfo>, SessionError> {
-        let rows: Vec<(String, String, i64)> = sqlx::query_as(SELECT_SESSIONS)
+        let rows: Vec<(String, String, Option<String>, i64, i64)> = sqlx::query_as(SELECT_SESSIONS)
             .fetch_all(&self.reader)
             .await?;
         rows.into_iter()
-            .map(|(id, workspace, created_at)| {
+            .map(|(id, workspace, text, created_at, updated_at)| {
                 let id = id
                     .parse()
                     .map_err(|e| SessionError::Db(sqlx::Error::Decode(Box::new(e))))?;
                 Ok(SessionInfo {
                     id,
                     workspace: PathBuf::from(workspace),
+                    title: text.as_deref().and_then(title),
                     created_at,
+                    updated_at,
                 })
             })
             .collect()
@@ -222,12 +238,20 @@ impl Session {
     /// - returns: unit or `SessionError`.
     pub async fn append(&mut self, msg: Message) -> Result<(), SessionError> {
         let (kind, body) = encode(&msg)?;
+        let id = self.id.to_string();
+        let mut tx = self.store.writer.begin().await?;
         sqlx::query(INSERT_MESSAGE)
-            .bind(self.id.to_string())
+            .bind(&id)
             .bind(kind)
             .bind(body)
-            .execute(&self.store.writer)
+            .execute(&mut *tx)
             .await?;
+        sqlx::query(UPDATE_SESSION_TIME)
+            .bind(now())
+            .bind(&id)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
         self.tokens = Self::next_tokens(self.tokens, &msg);
         Ok(())
     }
@@ -312,6 +336,11 @@ impl Session {
                 .execute(&mut *tx)
                 .await?;
         }
+        sqlx::query(UPDATE_SESSION_TIME)
+            .bind(now())
+            .bind(self.id.to_string())
+            .execute(&mut *tx)
+            .await?;
         tx.commit().await?;
         self.tokens = Self::count_tokens(&history);
         Ok(())
@@ -362,6 +391,59 @@ impl Session {
         };
         u32::try_from(chars.div_ceil(4)).unwrap_or(u32::MAX)
     }
+}
+
+/// Brings the database schema to the current version.
+///
+/// - `writer`: writer pool of the session database.
+/// - returns: unit or `SessionError`.
+async fn migrate(writer: &SqlitePool) -> Result<(), SessionError> {
+    let version: i64 = sqlx::query_scalar("PRAGMA user_version")
+        .fetch_one(writer)
+        .await?;
+    if version == 0 {
+        let tables: i64 = sqlx::query_scalar(SELECT_SESSIONS_TABLE)
+            .fetch_one(writer)
+            .await?;
+        let columns: i64 = sqlx::query_scalar(SELECT_UPDATED_AT_COLUMN)
+            .fetch_one(writer)
+            .await?;
+        if tables > 0 && columns == 0 {
+            let mut tx = writer.begin().await?;
+            for statement in ADD_UPDATED_AT {
+                sqlx::query(statement).execute(&mut *tx).await?;
+            }
+            tx.commit().await?;
+        }
+    }
+    for statement in SCHEMA {
+        sqlx::query(statement).execute(writer).await?;
+    }
+    if version < SCHEMA_VERSION {
+        sqlx::query(&format!("PRAGMA user_version = {SCHEMA_VERSION}"))
+            .execute(writer)
+            .await?;
+    }
+    Ok(())
+}
+
+/// Builds a session title from the text of its first user message.
+///
+/// - `text`: text of the first user message.
+/// - returns: title, or `None` if it is empty.
+fn title(text: &str) -> Option<String> {
+    let line = text.lines().next().unwrap_or("").trim();
+    (!line.is_empty()).then(|| line.chars().take(TITLE_CHARS).collect())
+}
+
+/// Returns the current time in unix seconds.
+///
+/// - returns: unix seconds, or 0 if the clock is before the epoch.
+fn now() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
+        .unwrap_or(0)
 }
 
 /// Serializes a message into its kind tag and JSON body.
@@ -1147,5 +1229,151 @@ mod tests {
             let expected: Vec<Message> = (0..20).map(|i| user(&i.to_string())).collect();
             assert_eq!(session.history().await.unwrap(), expected);
         }
+    }
+
+    async fn updated_at(store: &SessionStore, id: SessionId) -> (i64, i64) {
+        sqlx::query_as("SELECT created_at, updated_at FROM sessions WHERE id = ?")
+            .bind(id.to_string())
+            .fetch_one(&store.reader)
+            .await
+            .unwrap()
+    }
+
+    async fn user_version(pool: &SqlitePool) -> i64 {
+        sqlx::query_scalar("PRAGMA user_version")
+            .fetch_one(pool)
+            .await
+            .unwrap()
+    }
+
+    async fn list_title(f: &Fixture, messages: &[Message]) -> Option<String> {
+        let mut session = f.session().await;
+        append_all(&mut session, messages).await;
+        let list = f.store.list().await.unwrap();
+        list.into_iter()
+            .find(|info| info.id == session.id())
+            .unwrap()
+            .title
+    }
+
+    #[tokio::test]
+    async fn open_fresh_db_has_version_and_updated_at() {
+        let f = fixture().await;
+        assert_eq!(user_version(&f.store.writer).await, SCHEMA_VERSION);
+        let columns: i64 = sqlx::query_scalar(SELECT_UPDATED_AT_COLUMN)
+            .fetch_one(&f.store.reader)
+            .await
+            .unwrap();
+        assert_eq!(columns, 1);
+    }
+
+    #[tokio::test]
+    async fn open_migrates_old_sessions_table() {
+        let dir = tempfile::tempdir().unwrap();
+        let settings = SessionSettings {
+            db_path: dir.path().join("tosk.db"),
+            busy_timeout: Duration::from_secs(5),
+            compaction_threshold: 0.5,
+        };
+        let options = SqliteConnectOptions::new()
+            .filename(&settings.db_path)
+            .create_if_missing(true);
+        let old = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(options)
+            .await
+            .unwrap();
+        sqlx::query("CREATE TABLE sessions (id TEXT PRIMARY KEY, workspace TEXT NOT NULL, created_at INTEGER NOT NULL)")
+            .execute(&old)
+            .await
+            .unwrap();
+        let id = SessionId::new();
+        sqlx::query("INSERT INTO sessions (id, workspace, created_at) VALUES (?, ?, ?)")
+            .bind(id.to_string())
+            .bind(dir.path().to_str().unwrap())
+            .bind(1234_i64)
+            .execute(&old)
+            .await
+            .unwrap();
+        old.close().await;
+
+        let store = SessionStore::open(&settings).await.unwrap();
+        assert_eq!(updated_at(&store, id).await, (1234, 1234));
+        assert_eq!(user_version(&store.writer).await, SCHEMA_VERSION);
+        let list = store.list().await.unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].updated_at, 1234);
+        assert_eq!(list[0].title, None);
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn create_sets_updated_at_to_created_at() {
+        let f = fixture().await;
+        let session = f.session().await;
+        let (created_at, updated_at) = updated_at(&f.store, session.id()).await;
+        assert!(created_at > 0);
+        assert_eq!(updated_at, created_at);
+        let list = f.store.list().await.unwrap();
+        assert_eq!(list[0].updated_at, list[0].created_at);
+    }
+
+    #[tokio::test]
+    async fn append_raises_updated_at() {
+        let f = fixture().await;
+        let mut session = f.session().await;
+        sqlx::query("UPDATE sessions SET updated_at = 0 WHERE id = ?")
+            .bind(session.id().to_string())
+            .execute(&f.store.writer)
+            .await
+            .unwrap();
+
+        session.append(user("hi")).await.unwrap();
+
+        let (_, updated_at) = updated_at(&f.store, session.id()).await;
+        assert!(updated_at > 0);
+        assert_eq!(f.store.list().await.unwrap()[0].updated_at, updated_at);
+    }
+
+    #[tokio::test]
+    async fn list_title_is_first_line_of_first_user_message() {
+        let f = fixture().await;
+        let title = list_title(&f, &[user("fix the build\nit fails on ci")]).await;
+        assert_eq!(title.as_deref(), Some("fix the build"));
+    }
+
+    #[tokio::test]
+    async fn list_title_is_trimmed() {
+        let f = fixture().await;
+        let title = list_title(&f, &[user("   hello there \t\nrest")]).await;
+        assert_eq!(title.as_deref(), Some("hello there"));
+    }
+
+    #[tokio::test]
+    async fn list_title_is_cut_to_100_chars() {
+        let f = fixture().await;
+        let title = list_title(&f, &[user(&"ж".repeat(150))]).await.unwrap();
+        assert_eq!(title, "ж".repeat(100));
+    }
+
+    #[tokio::test]
+    async fn list_title_is_none_without_user_messages() {
+        let f = fixture().await;
+        assert_eq!(list_title(&f, &[]).await, None);
+        assert_eq!(list_title(&f, &[assistant("hello", None)]).await, None);
+        assert_eq!(list_title(&f, &[user("  \n second line")]).await, None);
+    }
+
+    #[tokio::test]
+    async fn list_title_ignores_later_user_messages() {
+        let f = fixture().await;
+        let messages = [
+            assistant("greeting", None),
+            user("first question"),
+            assistant("answer", None),
+            user("second question"),
+        ];
+        let title = list_title(&f, &messages).await;
+        assert_eq!(title.as_deref(), Some("first question"));
     }
 }
