@@ -1,0 +1,39 @@
+@startuml session
+!theme plain
+skinparam shadowing false
+hide footbox
+
+title tosk-protocol: one session, two clients
+
+participant "client A" as A
+participant "client B" as B
+participant toskd
+
+A -> toskd ++ : 1 session/create {workspace}
+toskd -> toskd : subscribe A
+toskd --> A -- : 1 {session_id}
+
+B -> toskd ++ : 1 session/open {session_id}
+toskd -> toskd : subscribe B
+toskd --> B -- : 1 null
+B -> toskd ++ : 2 session/history {session_id}
+toskd --> B -- : 2 [Message]
+
+A -> toskd ++ : 2 session/send {session_id, text}
+toskd --> A -- : 2 null
+loop 0..*
+  toskd ->> A : session/event chunk / tool_* / compaction_*
+  toskd ->> B : session/event chunk / tool_* / compaction_*
+end
+B -> toskd ++ : 3 session/send {session_id, text}
+toskd --> B -- : 3 error busy
+toskd ->> A : session/event turn_finished | turn_cancelled | turn_failed
+toskd ->> B : session/event turn_finished | turn_cancelled | turn_failed
+
+A -> toskd ++ : 3 session/close {session_id}
+toskd -> toskd : unsubscribe A,\nB still subscribed
+toskd --> A -- : 3 null
+
+B ->x toskd : connection closed
+toskd -> toskd : unsubscribe B,\nlast one: close session in tosk-core
+@enduml
