@@ -1,0 +1,20 @@
+[llm]
+endpoint = "http://localhost:8080/v1/"
+api_key = ""
+model = ""
+context_window = 128000
+
+[prompts]
+dir = "prompts"
+
+[session]
+db_path = "tosk.db"
+busy_timeout_ms = 5000
+compaction_threshold = 0.8
+tail_tokens = 8000
+
+[agent]
+max_steps = 50
+
+[tools]
+command_timeout_secs = 120
