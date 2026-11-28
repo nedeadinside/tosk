@@ -376,8 +376,9 @@ mod tests {
     fn settings(endpoint: &str) -> LlmSettings {
         LlmSettings {
             endpoint: endpoint.into(),
-            api_key: SecretString::from("k"),
             model: "m".into(),
+            api_key_env: "LLM_API_KEY".into(),
+            api_key: SecretString::from("k"),
             temperature: Some(0.5),
             max_tokens: Some(64),
             context_window: 4096,

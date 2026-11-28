@@ -1,10 +1,10 @@
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::io::ErrorKind;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use secrecy::SecretString;
 use serde::{Deserialize, Deserializer};
-use serde_json::{Map, Value};
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -12,6 +12,8 @@ pub struct Settings {
     pub llm: LlmSettings,
     #[serde(default)]
     pub prompts: PromptsSettings,
+    #[serde(default)]
+    pub instructions: InstructionsSettings,
     #[serde(default)]
     pub session: SessionSettings,
     #[serde(default)]
@@ -24,8 +26,11 @@ pub struct Settings {
 #[serde(deny_unknown_fields)]
 pub struct LlmSettings {
     pub endpoint: String,
-    pub api_key: SecretString,
     pub model: String,
+    #[serde(default = "default_api_key_env")]
+    pub api_key_env: String,
+    #[serde(skip, default = "empty_secret")]
+    pub api_key: SecretString,
     #[serde(default)]
     pub temperature: Option<f64>,
     #[serde(default)]
@@ -34,10 +39,18 @@ pub struct LlmSettings {
     pub context_window: u32,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct PromptsSettings {
-    pub dir: PathBuf,
+    pub system: Option<PathBuf>,
+    pub compaction: Option<PathBuf>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct InstructionsSettings {
+    pub global: PathBuf,
+    pub max_bytes: usize,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -69,60 +82,23 @@ pub enum ConfigError {
     #[error("config parse: {0}")]
     Parse(String),
     #[error("config missing: {0}")]
-    Missing(&'static str),
+    Missing(String),
 }
 
-#[derive(Clone, Copy)]
-enum Kind {
-    Str,
-    Num,
-}
+const CONFIG_FILE: &str = "config.toml";
 
-const ENV: [(&str, &str, &str, Kind); 12] = [
-    ("LLM_ENDPOINT", "llm", "endpoint", Kind::Str),
-    ("LLM_API_KEY", "llm", "api_key", Kind::Str),
-    ("LLM_MODEL", "llm", "model", Kind::Str),
-    ("LLM_TEMPERATURE", "llm", "temperature", Kind::Num),
-    ("LLM_MAX_TOKENS", "llm", "max_tokens", Kind::Num),
-    ("LLM_CONTEXT_WINDOW", "llm", "context_window", Kind::Num),
-    ("TOSK_PROMPTS_DIR", "prompts", "dir", Kind::Str),
-    ("TOSK_DB_PATH", "session", "db_path", Kind::Str),
-    (
-        "TOSK_BUSY_TIMEOUT_MS",
-        "session",
-        "busy_timeout_ms",
-        Kind::Num,
-    ),
-    (
-        "TOSK_COMPACTION_THRESHOLD",
-        "session",
-        "compaction_threshold",
-        Kind::Num,
-    ),
-    ("TOSK_MAX_STEPS", "agent", "max_steps", Kind::Num),
-    (
-        "TOSK_COMMAND_TIMEOUT_SECS",
-        "tools",
-        "command_timeout_secs",
-        Kind::Num,
-    ),
-];
+const DOTENV_FILE: &str = ".env";
 
-const REQUIRED: [(&str, &str); 3] = [
-    ("endpoint", "llm.endpoint"),
-    ("api_key", "llm.api_key"),
-    ("model", "llm.model"),
-];
+const REQUIRED: [&str; 2] = ["endpoint", "model"];
 
-const DEFAULT_CONFIG: &str = "tosk.toml";
-
-impl Default for PromptsSettings {
-    /// Builds default prompts settings.
+impl Default for InstructionsSettings {
+    /// Builds default instructions settings.
     ///
-    /// - returns: `PromptsSettings`.
+    /// - returns: `InstructionsSettings`.
     fn default() -> Self {
         Self {
-            dir: "prompts".into(),
+            global: "AGENTS.md".into(),
+            max_bytes: 32 * 1024,
         }
     }
 }
@@ -161,70 +137,90 @@ impl Default for ToolsSettings {
 }
 
 impl Settings {
-    /// Loads settings from the config file, the `.env` file and the process environment.
+    /// Loads settings from `config.toml` and the api key from the environment or `.env` in the working directory.
     ///
     /// - returns: `Settings` or `ConfigError`.
     pub fn load() -> Result<Settings, ConfigError> {
-        let dotenv = read_dotenv(".env")?;
-        let lookup = |key: &str| std::env::var(key).ok().or_else(|| dotenv.get(key).cloned());
-        let toml = match lookup("TOSK_CONFIG").filter(|v| !v.trim().is_empty()) {
-            Some(path) => std::fs::read_to_string(path)?,
-            None => match std::fs::read_to_string(DEFAULT_CONFIG) {
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
-                other => other?,
-            },
-        };
-        Self::from_sources(&toml, lookup)
+        Self::load_from(Path::new(""), |key| std::env::var(key).ok())
     }
 
-    /// Builds settings from config file text with environment overrides.
+    /// Builds settings from config file text and an api key lookup.
     ///
     /// - `toml`: config file contents.
-    /// - `lookup`: returns the raw value for an environment variable name.
+    /// - `lookup`: returns the value of an environment variable by name.
     /// - returns: `Settings` or `ConfigError`.
     pub fn from_sources(
         toml: &str,
         lookup: impl Fn(&str) -> Option<String>,
     ) -> Result<Settings, ConfigError> {
-        let mut root: Map<String, Value> =
-            toml::from_str(toml).map_err(|e| ConfigError::Parse(e.to_string()))?;
-        for (key, section, field, kind) in ENV {
-            let Some(raw) = lookup(key).filter(|v| !v.trim().is_empty()) else {
-                continue;
-            };
-            let value = match kind {
-                Kind::Str => Value::String(raw),
-                Kind::Num => serde_json::from_str::<serde_json::Number>(raw.trim())
-                    .map(Value::Number)
-                    .map_err(|_| ConfigError::Parse(format!("{key}: invalid value {raw:?}")))?,
-            };
-            let table = root
-                .entry(section)
-                .or_insert_with(|| Value::Object(Map::new()));
-            let Value::Object(table) = table else {
-                return Err(ConfigError::Parse(format!("{section} must be a table")));
-            };
-            table.insert(field.into(), value);
-        }
-        let llm = root.get("llm").and_then(Value::as_object);
-        for (field, name) in REQUIRED {
+        let table: toml::Table = toml::from_str(toml).map_err(parse_error)?;
+        let llm = table.get("llm").and_then(toml::Value::as_table);
+        for field in REQUIRED {
             let present = llm
                 .and_then(|t| t.get(field))
                 .is_some_and(|v| v.as_str().is_none_or(|s| !s.trim().is_empty()));
             if !present {
-                return Err(ConfigError::Missing(name));
+                return Err(ConfigError::Missing(format!("llm.{field}")));
             }
         }
-        let settings: Settings = serde_json::from_value(Value::Object(root))
-            .map_err(|e| ConfigError::Parse(e.to_string()))?;
+        let mut settings: Settings = toml::Value::Table(table).try_into().map_err(parse_error)?;
         let threshold = settings.session.compaction_threshold;
         if !(threshold > 0.0 && threshold <= 1.0) {
             return Err(ConfigError::Parse(
                 "compaction_threshold must be in (0, 1]".into(),
             ));
         }
+        let key = lookup(&settings.llm.api_key_env)
+            .filter(|v| !v.trim().is_empty())
+            .ok_or_else(|| ConfigError::Missing(settings.llm.api_key_env.clone()))?;
+        settings.llm.api_key = SecretString::from(key);
         Ok(settings)
     }
+
+    /// Loads settings from the config and dotenv files in a directory.
+    ///
+    /// - `dir`: directory with `config.toml` and `.env`.
+    /// - `env`: returns the value of a process environment variable by name.
+    /// - returns: `Settings` or `ConfigError`.
+    fn load_from(
+        dir: &Path,
+        env: impl Fn(&str) -> Option<String>,
+    ) -> Result<Settings, ConfigError> {
+        let toml = match std::fs::read_to_string(dir.join(CONFIG_FILE)) {
+            Err(e) if e.kind() == ErrorKind::NotFound => {
+                return Err(ConfigError::Missing(CONFIG_FILE.into()));
+            }
+            other => other?,
+        };
+        let dotenv = read_dotenv(&dir.join(DOTENV_FILE))?;
+        Self::from_sources(&toml, |key| {
+            env(key)
+                .filter(|v| !v.is_empty())
+                .or_else(|| dotenv.get(key).cloned())
+        })
+    }
+}
+
+/// Converts a toml error into a parse error.
+///
+/// - `e`: toml error.
+/// - returns: `ConfigError::Parse`.
+fn parse_error(e: impl std::fmt::Display) -> ConfigError {
+    ConfigError::Parse(e.to_string())
+}
+
+/// Returns the default name of the api key variable.
+///
+/// - returns: variable name.
+fn default_api_key_env() -> String {
+    "LLM_API_KEY".into()
+}
+
+/// Returns an empty api key that is replaced after parsing.
+///
+/// - returns: empty `SecretString`.
+fn empty_secret() -> SecretString {
+    SecretString::from("")
 }
 
 /// Returns the default llm context window.
@@ -254,10 +250,10 @@ fn secs<'de, D: Deserializer<'de>>(d: D) -> Result<Duration, D::Error> {
 ///
 /// - `path`: dotenv file path.
 /// - returns: map of variables (empty if the file is absent) or `ConfigError`.
-fn read_dotenv(path: &str) -> Result<HashMap<String, String>, ConfigError> {
+fn read_dotenv(path: &Path) -> Result<HashMap<String, String>, ConfigError> {
     let iter = match dotenvy::from_path_iter(path) {
         Ok(iter) => iter,
-        Err(dotenvy::Error::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {
+        Err(dotenvy::Error::Io(e)) if e.kind() == ErrorKind::NotFound => {
             return Ok(HashMap::new());
         }
         Err(dotenvy::Error::Io(e)) => return Err(ConfigError::Io(e)),
@@ -271,7 +267,6 @@ fn read_dotenv(path: &str) -> Result<HashMap<String, String>, ConfigError> {
 mod tests {
     use super::*;
     use secrecy::ExposeSecret;
-    use std::io::Write;
 
     fn lookup(pairs: &[(&str, &str)]) -> impl Fn(&str) -> Option<String> {
         let map: HashMap<String, String> = pairs
@@ -281,27 +276,26 @@ mod tests {
         move |key| map.get(key).cloned()
     }
 
-    fn from_env(pairs: &[(&str, &str)]) -> Result<Settings, ConfigError> {
-        Settings::from_sources("", lookup(pairs))
-    }
+    const MINIMAL_TOML: &str = "[llm]\nendpoint = \"e\"\nmodel = \"m\"\n";
 
-    const ENV_REQUIRED: [(&str, &str); 3] = [
-        ("LLM_ENDPOINT", "http://localhost:8080/v1/"),
-        ("LLM_API_KEY", "secret"),
-        ("LLM_MODEL", "test-model"),
-    ];
+    const KEY: [(&str, &str); 1] = [("LLM_API_KEY", "secret")];
 
     const FULL_TOML: &str = r#"
 [llm]
 endpoint = "http://file/v1/"
-api_key = "file-key"
 model = "file-model"
+api_key_env = "MY_KEY"
 temperature = 0.3
 max_tokens = 256
 context_window = 2000
 
 [prompts]
-dir = "/file/prompts"
+system = "/file/system.md"
+compaction = "/file/compaction.md"
+
+[instructions]
+global = "/file/AGENTS.md"
+max_bytes = 100
 
 [session]
 db_path = "/file/db.sqlite"
@@ -317,14 +311,18 @@ command_timeout_secs = 9
 
     #[test]
     fn defaults_apply_when_only_required_set() {
-        let s = from_env(&ENV_REQUIRED).unwrap();
-        assert_eq!(s.llm.endpoint, "http://localhost:8080/v1/");
+        let s = Settings::from_sources(MINIMAL_TOML, lookup(&KEY)).unwrap();
+        assert_eq!(s.llm.endpoint, "e");
+        assert_eq!(s.llm.model, "m");
+        assert_eq!(s.llm.api_key_env, "LLM_API_KEY");
         assert_eq!(s.llm.api_key.expose_secret(), "secret");
-        assert_eq!(s.llm.model, "test-model");
         assert_eq!(s.llm.temperature, None);
         assert_eq!(s.llm.max_tokens, None);
         assert_eq!(s.llm.context_window, 128_000);
-        assert_eq!(s.prompts.dir, PathBuf::from("prompts"));
+        assert_eq!(s.prompts.system, None);
+        assert_eq!(s.prompts.compaction, None);
+        assert_eq!(s.instructions.global, PathBuf::from("AGENTS.md"));
+        assert_eq!(s.instructions.max_bytes, 32768);
         assert_eq!(s.session.db_path, PathBuf::from("tosk.db"));
         assert_eq!(s.session.busy_timeout, Duration::from_secs(5));
         assert_eq!(s.session.compaction_threshold, 0.8);
@@ -333,41 +331,22 @@ command_timeout_secs = 9
     }
 
     #[test]
-    fn env_overrides_are_parsed() {
-        let mut pairs = ENV_REQUIRED.to_vec();
-        pairs.extend([
-            ("LLM_TEMPERATURE", "0.2"),
-            ("LLM_MAX_TOKENS", "512"),
-            ("LLM_CONTEXT_WINDOW", "1000"),
-            ("TOSK_PROMPTS_DIR", "/p"),
-            ("TOSK_DB_PATH", "/db.sqlite"),
-            ("TOSK_BUSY_TIMEOUT_MS", "100"),
-            ("TOSK_COMPACTION_THRESHOLD", "0.5"),
-            ("TOSK_MAX_STEPS", "3"),
-            ("TOSK_COMMAND_TIMEOUT_SECS", "7"),
-        ]);
-        let s = from_env(&pairs).unwrap();
-        assert_eq!(s.llm.temperature, Some(0.2));
-        assert_eq!(s.llm.max_tokens, Some(512));
-        assert_eq!(s.llm.context_window, 1000);
-        assert_eq!(s.prompts.dir, PathBuf::from("/p"));
-        assert_eq!(s.session.db_path, PathBuf::from("/db.sqlite"));
-        assert_eq!(s.session.busy_timeout, Duration::from_millis(100));
-        assert_eq!(s.session.compaction_threshold, 0.5);
-        assert_eq!(s.agent.max_steps, 3);
-        assert_eq!(s.tools.command_timeout, Duration::from_secs(7));
-    }
-
-    #[test]
     fn toml_file_is_deserialized() {
-        let s = Settings::from_sources(FULL_TOML, lookup(&[])).unwrap();
+        let s = Settings::from_sources(FULL_TOML, lookup(&[("MY_KEY", "file-key")])).unwrap();
         assert_eq!(s.llm.endpoint, "http://file/v1/");
-        assert_eq!(s.llm.api_key.expose_secret(), "file-key");
         assert_eq!(s.llm.model, "file-model");
+        assert_eq!(s.llm.api_key_env, "MY_KEY");
+        assert_eq!(s.llm.api_key.expose_secret(), "file-key");
         assert_eq!(s.llm.temperature, Some(0.3));
         assert_eq!(s.llm.max_tokens, Some(256));
         assert_eq!(s.llm.context_window, 2000);
-        assert_eq!(s.prompts.dir, PathBuf::from("/file/prompts"));
+        assert_eq!(s.prompts.system, Some(PathBuf::from("/file/system.md")));
+        assert_eq!(
+            s.prompts.compaction,
+            Some(PathBuf::from("/file/compaction.md"))
+        );
+        assert_eq!(s.instructions.global, PathBuf::from("/file/AGENTS.md"));
+        assert_eq!(s.instructions.max_bytes, 100);
         assert_eq!(s.session.db_path, PathBuf::from("/file/db.sqlite"));
         assert_eq!(s.session.busy_timeout, Duration::from_millis(250));
         assert_eq!(s.session.compaction_threshold, 0.6);
@@ -376,90 +355,141 @@ command_timeout_secs = 9
     }
 
     #[test]
-    fn env_overrides_file() {
+    fn environment_does_not_override_settings() {
         let s = Settings::from_sources(
-            FULL_TOML,
-            lookup(&[("LLM_MODEL", "env-model"), ("TOSK_MAX_STEPS", "8")]),
+            MINIMAL_TOML,
+            lookup(&[
+                ("LLM_API_KEY", "k"),
+                ("LLM_MODEL", "env-model"),
+                ("LLM_ENDPOINT", "env-endpoint"),
+                ("TOSK_MAX_STEPS", "8"),
+                ("TOSK_DB_PATH", "/env.db"),
+            ]),
         )
         .unwrap();
-        assert_eq!(s.llm.model, "env-model");
-        assert_eq!(s.agent.max_steps, 8);
-        assert_eq!(s.llm.endpoint, "http://file/v1/");
-        assert_eq!(s.session.compaction_threshold, 0.6);
+        assert_eq!(s.llm.model, "m");
+        assert_eq!(s.llm.endpoint, "e");
+        assert_eq!(s.agent.max_steps, 50);
+        assert_eq!(s.session.db_path, PathBuf::from("tosk.db"));
     }
 
     #[test]
     fn partial_section_keeps_other_defaults() {
-        let toml = "[llm]\nendpoint = \"e\"\napi_key = \"k\"\nmodel = \"m\"\n[session]\ncompaction_threshold = 0.3\n";
-        let s = Settings::from_sources(toml, lookup(&[])).unwrap();
+        let toml = format!("{MINIMAL_TOML}[session]\ncompaction_threshold = 0.3\n");
+        let s = Settings::from_sources(&toml, lookup(&KEY)).unwrap();
         assert_eq!(s.session.compaction_threshold, 0.3);
         assert_eq!(s.session.db_path, PathBuf::from("tosk.db"));
         assert_eq!(s.session.busy_timeout, Duration::from_secs(5));
+        let toml = format!("{MINIMAL_TOML}[instructions]\nmax_bytes = 10\n");
+        let s = Settings::from_sources(&toml, lookup(&KEY)).unwrap();
+        assert_eq!(s.instructions.max_bytes, 10);
+        assert_eq!(s.instructions.global, PathBuf::from("AGENTS.md"));
     }
 
     #[test]
-    fn empty_values_count_as_unset() {
-        let mut pairs = ENV_REQUIRED.to_vec();
-        pairs.push(("LLM_TEMPERATURE", ""));
-        assert_eq!(from_env(&pairs).unwrap().llm.temperature, None);
-
-        let err = from_env(&[
-            ("LLM_ENDPOINT", " "),
-            ("LLM_API_KEY", "k"),
-            ("LLM_MODEL", "m"),
-        ])
-        .unwrap_err();
-        assert!(matches!(err, ConfigError::Missing("llm.endpoint")));
-
-        let toml = "[llm]\nendpoint = \"\"\napi_key = \"k\"\nmodel = \"m\"\n";
-        let err = Settings::from_sources(toml, lookup(&[])).unwrap_err();
-        assert!(matches!(err, ConfigError::Missing("llm.endpoint")));
-    }
-
-    #[test]
-    fn missing_required_is_reported() {
-        let err = from_env(&ENV_REQUIRED[..2]).unwrap_err();
-        assert!(matches!(err, ConfigError::Missing("llm.model")));
-    }
-
-    #[test]
-    fn invalid_values_are_rejected() {
-        for (key, value) in [
-            ("LLM_MAX_TOKENS", "-1"),
-            ("TOSK_MAX_STEPS", "many"),
-            ("TOSK_COMPACTION_THRESHOLD", "1.5"),
-            ("TOSK_COMPACTION_THRESHOLD", "0"),
+    fn missing_or_empty_required_is_reported() {
+        for (toml, name) in [
+            ("", "llm.endpoint"),
+            ("[llm]\nmodel = \"m\"\n", "llm.endpoint"),
+            ("[llm]\nendpoint = \" \"\nmodel = \"m\"\n", "llm.endpoint"),
+            ("[llm]\nendpoint = \"e\"\n", "llm.model"),
+            ("[llm]\nendpoint = \"e\"\nmodel = \"\"\n", "llm.model"),
         ] {
-            let mut pairs = ENV_REQUIRED.to_vec();
-            pairs.push((key, value));
-            let err = from_env(&pairs).unwrap_err();
-            assert!(matches!(err, ConfigError::Parse(_)), "{key}={value}");
+            let err = Settings::from_sources(toml, lookup(&KEY)).unwrap_err();
+            assert!(
+                matches!(&err, ConfigError::Missing(m) if m == name),
+                "{toml}: {err:?}"
+            );
         }
+    }
+
+    #[test]
+    fn missing_or_empty_api_key_names_the_variable() {
+        for pairs in [
+            vec![],
+            vec![("LLM_API_KEY", "")],
+            vec![("LLM_API_KEY", " ")],
+        ] {
+            let err = Settings::from_sources(MINIMAL_TOML, lookup(&pairs)).unwrap_err();
+            assert!(matches!(&err, ConfigError::Missing(m) if m == "LLM_API_KEY"));
+        }
+        let toml = format!("{MINIMAL_TOML}api_key_env = \"OTHER\"\n");
+        let err = Settings::from_sources(&toml, lookup(&KEY)).unwrap_err();
+        assert!(matches!(&err, ConfigError::Missing(m) if m == "OTHER"));
+    }
+
+    #[test]
+    fn api_key_in_config_is_rejected() {
+        let toml = format!("{MINIMAL_TOML}api_key = \"k\"\n");
+        let err = Settings::from_sources(&toml, lookup(&KEY)).unwrap_err();
+        assert!(matches!(err, ConfigError::Parse(_)));
     }
 
     #[test]
     fn invalid_toml_is_rejected() {
         for toml in [
-            "[llm",
-            "prompts = 1\n[llm]\nendpoint = \"e\"\napi_key = \"k\"\nmodel = \"m\"\n",
-            "[llm]\nendpoint = \"e\"\napi_key = \"k\"\nmodel = \"m\"\ntypo = 1\n",
-            "[llm]\nendpoint = \"e\"\napi_key = \"k\"\nmodel = \"m\"\n[agent]\nmax_steps = \"x\"\n",
+            "[llm".to_string(),
+            format!("prompts = 1\n{MINIMAL_TOML}"),
+            format!("{MINIMAL_TOML}typo = 1\n"),
+            format!("{MINIMAL_TOML}[unknown]\nx = 1\n"),
+            format!("{MINIMAL_TOML}[prompts]\ndir = \"prompts\"\n"),
+            format!("{MINIMAL_TOML}[instructions]\nglobal = \"a\"\nextra = 1\n"),
+            format!("{MINIMAL_TOML}[agent]\nmax_steps = \"x\"\n"),
+            format!("{MINIMAL_TOML}max_tokens = -1\n"),
+            format!("{MINIMAL_TOML}[session]\ncompaction_threshold = 1.5\n"),
+            format!("{MINIMAL_TOML}[session]\ncompaction_threshold = 0.0\n"),
         ] {
-            let err = Settings::from_sources(toml, lookup(&[])).unwrap_err();
+            let err = Settings::from_sources(&toml, lookup(&KEY)).unwrap_err();
             assert!(matches!(err, ConfigError::Parse(_)), "{toml}");
         }
+    }
+
+    #[test]
+    fn load_without_config_file_is_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join(".env"), "LLM_API_KEY=k\n").unwrap();
+        let err = Settings::load_from(dir.path(), |_| None).unwrap_err();
+        assert!(matches!(&err, ConfigError::Missing(m) if m == "config.toml"));
+    }
+
+    #[test]
+    fn load_reads_api_key_from_env_then_dotenv() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("config.toml"), MINIMAL_TOML).unwrap();
+        let err = Settings::load_from(dir.path(), |_| None).unwrap_err();
+        assert!(matches!(&err, ConfigError::Missing(m) if m == "LLM_API_KEY"));
+
+        std::fs::write(
+            dir.path().join(".env"),
+            "LLM_API_KEY=from-file\nLLM_MODEL=ignored\n",
+        )
+        .unwrap();
+        let s = Settings::load_from(dir.path(), |_| None).unwrap();
+        assert_eq!(s.llm.api_key.expose_secret(), "from-file");
+        assert_eq!(s.llm.model, "m");
+
+        let s = Settings::load_from(dir.path(), |key| {
+            (key == "LLM_API_KEY").then(|| "from-env".to_string())
+        })
+        .unwrap();
+        assert_eq!(s.llm.api_key.expose_secret(), "from-env");
+
+        let s = Settings::load_from(dir.path(), |_| Some(String::new())).unwrap();
+        assert_eq!(s.llm.api_key.expose_secret(), "from-file");
     }
 
     #[test]
     fn dotenv_file_is_read_and_absent_file_is_empty() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join(".env");
-        assert!(read_dotenv(path.to_str().unwrap()).unwrap().is_empty());
+        assert!(read_dotenv(&path).unwrap().is_empty());
 
-        let mut file = std::fs::File::create(&path).unwrap();
-        writeln!(file, "LLM_MODEL=from-file\nLLM_TEMPERATURE=").unwrap();
-        let vars = read_dotenv(path.to_str().unwrap()).unwrap();
-        assert_eq!(vars.get("LLM_MODEL").map(String::as_str), Some("from-file"));
-        assert_eq!(vars.get("LLM_TEMPERATURE").map(String::as_str), Some(""));
+        std::fs::write(&path, "LLM_API_KEY=from-file\nOTHER=\n").unwrap();
+        let vars = read_dotenv(&path).unwrap();
+        assert_eq!(
+            vars.get("LLM_API_KEY").map(String::as_str),
+            Some("from-file")
+        );
+        assert_eq!(vars.get("OTHER").map(String::as_str), Some(""));
     }
 }

@@ -35,7 +35,6 @@ enum SessionError <<thiserror>> {
   InvalidWorkspace
   {field} Db(sqlx::Error)
   {field} Llm(LlmError)
-  {field} Prompt(PromptError)
 }
 
 class SessionSettings <<config>>

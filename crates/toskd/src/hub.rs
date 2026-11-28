@@ -253,7 +253,8 @@ mod tests {
     use tokio::sync::mpsc::error::TryRecvError;
     use tokio::time::timeout;
     use tosk_core::config::{
-        AgentSettings, LlmSettings, PromptsSettings, SessionSettings, Settings, ToolsSettings,
+        AgentSettings, InstructionsSettings, LlmSettings, PromptsSettings, SessionSettings,
+        Settings, ToolsSettings,
     };
     use tosk_core::types::EventKind;
 
@@ -281,14 +282,17 @@ mod tests {
         Settings {
             llm: LlmSettings {
                 endpoint: "http://127.0.0.1:9/v1/".into(),
-                api_key: "test".into(),
                 model: "mock".into(),
+                api_key_env: "LLM_API_KEY".into(),
+                api_key: "test".into(),
                 temperature: None,
                 max_tokens: None,
                 context_window: 1000,
             },
-            prompts: PromptsSettings {
-                dir: dir.path().join("prompts"),
+            prompts: PromptsSettings::default(),
+            instructions: InstructionsSettings {
+                global: dir.path().join("AGENTS.md"),
+                ..InstructionsSettings::default()
             },
             session: SessionSettings {
                 db_path: dir.path().join("tosk.db"),
@@ -306,10 +310,6 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let workspace = dir.path().join("ws");
         std::fs::create_dir(&workspace).unwrap();
-        let prompts = dir.path().join("prompts");
-        std::fs::create_dir(&prompts).unwrap();
-        std::fs::write(prompts.join("system.md"), "work in {workspace}").unwrap();
-        std::fs::write(prompts.join("compaction.md"), "summarize").unwrap();
         let runtime = timeout(WAIT, Runtime::start_with(settings(&dir), events))
             .await
             .unwrap()

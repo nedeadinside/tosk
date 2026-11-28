@@ -1,11 +1,12 @@
 [llm]
 endpoint = "http://localhost:8080/v1/"
-api_key = ""
 model = ""
+api_key_env = "LLM_API_KEY"
 context_window = 128000
 
-[prompts]
-dir = "prompts"
+[instructions]
+global = "AGENTS.md"
+max_bytes = 32768
 
 [session]
 db_path = "tosk.db"

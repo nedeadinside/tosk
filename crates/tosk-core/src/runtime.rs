@@ -72,7 +72,7 @@ enum Command {
     },
     Loaded {
         id: SessionId,
-        result: Result<Session, SessionError>,
+        result: Result<(Session, String), SessionError>,
         reply: Reply<SessionId>,
     },
 }
@@ -99,7 +99,7 @@ struct RuntimeActor {
 }
 
 impl Runtime {
-    /// Starts the runtime with settings loaded from the environment.
+    /// Starts the runtime with settings loaded from the working directory.
     ///
     /// - `events`: channel that receives session events.
     /// - returns: `Runtime` or `RuntimeError`.
@@ -117,7 +117,7 @@ impl Runtime {
         events: mpsc::Sender<Event>,
     ) -> Result<Runtime, RuntimeError> {
         let llm = LlmClient::new(&settings.llm)?;
-        let prompts = Prompts::new(&settings.prompts)?;
+        let prompts = Prompts::new(&settings.prompts, &settings.instructions)?;
         let store = Arc::new(SessionStore::open(&settings.session).await?);
         let tools = ToolRegistry::new(&settings.tools);
         let (agent_tx, agent_events) = mpsc::channel(AGENT_EVENTS_CAPACITY);
@@ -292,7 +292,7 @@ impl RuntimeActor {
         }
     }
 
-    /// Starts loading a session in a background task.
+    /// Starts loading a session and building its system prompt in a background task.
     ///
     /// - `id`: session id.
     /// - `reply`: caller reply sender.
@@ -306,8 +306,15 @@ impl RuntimeActor {
             return;
         };
         self.sessions.insert(id, SessionState::Loading);
+        let prompts = self.deps.prompts.clone();
         tokio::spawn(async move {
-            let result = load.await;
+            let result = match load.await {
+                Ok(session) => {
+                    let system = prompts.system_prompt(session.workspace()).await;
+                    Ok((session, system))
+                }
+                Err(e) => Err(e),
+            };
             let _ = control.send(Command::Loaded { id, result, reply }).await;
         });
     }
@@ -338,12 +345,12 @@ impl RuntimeActor {
     /// Activates a session whose loading has finished.
     ///
     /// - `id`: session id.
-    /// - `result`: loaded session or `SessionError`.
+    /// - `result`: loaded session with its system prompt, or `SessionError`.
     /// - `reply`: caller reply sender.
     fn loaded(
         &mut self,
         id: SessionId,
-        result: Result<Session, SessionError>,
+        result: Result<(Session, String), SessionError>,
         reply: Reply<SessionId>,
     ) {
         if self.shutting_down {
@@ -352,8 +359,8 @@ impl RuntimeActor {
             return;
         }
         match result {
-            Ok(session) => {
-                let (agent, handle) = Agent::new(session, self.deps.clone());
+            Ok((session, system)) => {
+                let (agent, handle) = Agent::new(session, system, self.deps.clone());
                 let task = self.agents.spawn(agent.run());
                 self.task_ids.insert(task.id(), id);
                 self.sessions.insert(id, SessionState::Idle(handle));
@@ -501,7 +508,7 @@ impl RuntimeActor {
 mod tests {
     use super::*;
     use crate::config::{AgentSettings, PromptsSettings, SessionSettings, ToolsSettings};
-    use crate::testing::{MockLlm, MockReply, write_prompts};
+    use crate::testing::{MockLlm, MockReply, test_instructions};
     use std::time::{Duration, Instant};
     use tempfile::TempDir;
     use tokio::task::JoinHandle;
@@ -520,9 +527,8 @@ mod tests {
     fn settings(dir: &TempDir, mock: &MockLlm) -> Settings {
         Settings {
             llm: mock.settings(),
-            prompts: PromptsSettings {
-                dir: dir.path().join("prompts"),
-            },
+            prompts: PromptsSettings::default(),
+            instructions: test_instructions(dir.path()),
             session: SessionSettings {
                 db_path: dir.path().join("tosk.db"),
                 busy_timeout: Duration::from_secs(5),
@@ -539,7 +545,6 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let workspace = dir.path().join("ws");
         std::fs::create_dir(&workspace).unwrap();
-        write_prompts(&dir.path().join("prompts"));
         let (tx, mut rx) = mpsc::channel(4);
         let (out, events) = mpsc::unbounded_channel();
         let drain = tokio::spawn(async move {
@@ -627,21 +632,97 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn start_fails_without_prompt_files() {
+    async fn start_fails_on_missing_prompt_override() {
         let mock = MockLlm::start(vec![]).await;
         let dir = tempfile::tempdir().unwrap();
+        let mut settings = settings(&dir, &mock);
+        settings.prompts.compaction = Some(dir.path().join("compaction.md"));
         let (tx, _rx) = mpsc::channel(4);
-        let result = timeout(WAIT, Runtime::start_with(settings(&dir, &mock), tx))
+        let result = timeout(WAIT, Runtime::start_with(settings, tx))
             .await
             .unwrap();
-        assert!(matches!(result, Err(RuntimeError::Prompt(_))));
+        assert!(matches!(
+            result,
+            Err(RuntimeError::Prompt(PromptError::Missing(p))) if p == dir.path().join("compaction.md")
+        ));
+    }
+
+    #[tokio::test]
+    async fn prompt_override_is_sent_with_workspace() {
+        let mock = MockLlm::start(vec![]).await;
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = dir.path().join("ws");
+        std::fs::create_dir(&workspace).unwrap();
+        std::fs::write(dir.path().join("system.md"), "custom in {workspace}").unwrap();
+        let mut settings = settings(&dir, &mock);
+        settings.prompts.system = Some(dir.path().join("system.md"));
+        let (tx, mut rx) = mpsc::channel(16);
+        let runtime = timeout(WAIT, Runtime::start_with(settings, tx))
+            .await
+            .unwrap()
+            .unwrap();
+        let id = timeout(WAIT, runtime.create(workspace.clone()))
+            .await
+            .unwrap()
+            .unwrap();
+        timeout(WAIT, runtime.send(id, "hi".into()))
+            .await
+            .unwrap()
+            .unwrap();
+        loop {
+            let event = timeout(WAIT, rx.recv()).await.unwrap().unwrap();
+            if turn_over(&event.kind) {
+                break;
+            }
+        }
+        let workspace = std::fs::canonicalize(&workspace).unwrap();
+        assert_eq!(
+            mock.requests()[0]["messages"][0]["content"],
+            format!("custom in {}", workspace.display())
+        );
+        timeout(WAIT, runtime.shutdown()).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn system_prompt_is_built_once_per_load() {
+        let mock = MockLlm::start(vec![]).await;
+        let mut h = harness(&mock).await;
+        std::fs::write(h.dir.path().join("AGENTS.md"), "global rule").unwrap();
+        std::fs::write(h.workspace.join("AGENTS.md"), "old rule").unwrap();
+        let id = h.create().await;
+        std::fs::write(h.workspace.join("AGENTS.md"), "new rule").unwrap();
+
+        let system = |index: usize| {
+            mock.requests()[index]["messages"][0]["content"]
+                .as_str()
+                .unwrap()
+                .to_string()
+        };
+        h.send(id, "first").await.unwrap();
+        h.turn(id).await;
+        let first = system(0);
+        assert!(first.contains("global rule"));
+        assert!(first.contains("old rule"));
+        assert!(!first.contains("new rule"));
+        h.send(id, "second").await.unwrap();
+        h.turn(id).await;
+        assert_eq!(system(1), first);
+
+        timeout(WAIT, h.runtime.close(id)).await.unwrap().unwrap();
+        timeout(WAIT, h.runtime.open(id)).await.unwrap().unwrap();
+        h.send(id, "third").await.unwrap();
+        h.turn(id).await;
+        let reopened = system(2);
+        assert!(reopened.contains("global rule"));
+        assert!(reopened.contains("new rule"));
+        assert!(!reopened.contains("old rule"));
+        h.shutdown().await;
     }
 
     #[tokio::test]
     async fn start_fails_on_bad_endpoint() {
         let mock = MockLlm::start(vec![]).await;
         let dir = tempfile::tempdir().unwrap();
-        write_prompts(&dir.path().join("prompts"));
         let mut settings = settings(&dir, &mock);
         settings.llm.endpoint = "not a url".into();
         let (tx, _rx) = mpsc::channel(4);

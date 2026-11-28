@@ -6,13 +6,14 @@ use tokio_util::sync::CancellationToken;
 
 use crate::config::AgentSettings;
 use crate::llm::{ChatChunk, ChatRequest, LlmClient, LlmError};
-use crate::prompts::{PromptError, Prompts};
+use crate::prompts::Prompts;
 use crate::session::{Session, SessionError};
 use crate::tools::{ToolContext, ToolRegistry};
 use crate::types::{Event, EventKind, Message, ToolCall, ToolResult, ToolSpec, ToolStatus, Usage};
 
 pub struct Agent {
     session: Session,
+    system: String,
     deps: AgentDeps,
     requests: mpsc::UnboundedReceiver<RunRequest>,
 }
@@ -54,8 +55,6 @@ pub enum AgentError {
     Llm(#[from] LlmError),
     #[error(transparent)]
     Session(#[from] SessionError),
-    #[error(transparent)]
-    Prompt(#[from] PromptError),
 }
 
 #[derive(Debug, Default, PartialEq)]
@@ -69,12 +68,14 @@ impl Agent {
     /// Creates an agent for a session and a handle that feeds it requests.
     ///
     /// - `session`: session the agent works in.
+    /// - `system`: system prompt used for every request of the session.
     /// - `deps`: shared services and settings.
     /// - returns: `Agent` and its `AgentHandle`.
-    pub fn new(session: Session, deps: AgentDeps) -> (Agent, AgentHandle) {
+    pub fn new(session: Session, system: String, deps: AgentDeps) -> (Agent, AgentHandle) {
         let (tx, requests) = mpsc::unbounded_channel();
         let agent = Agent {
             session,
+            system,
             deps,
             requests,
         };
@@ -115,23 +116,18 @@ impl Agent {
         cancel: &CancellationToken,
     ) -> Result<TurnOutcome, AgentError> {
         self.session.append(Message::User { text }).await?;
-        let system = self
-            .deps
-            .prompts
-            .system_prompt(self.session.workspace())
-            .await?;
         let specs = self.deps.tools.specs();
         for _ in 0..self.deps.settings.max_steps {
             if cancel.is_cancelled() {
                 return Ok(TurnOutcome::Cancelled);
             }
             if self.session.over_limit(self.deps.llm.context_window())
-                && !self.compact(&system, &specs, cancel).await?
+                && !self.compact(&specs, cancel).await?
             {
                 return Ok(TurnOutcome::Cancelled);
             }
             let req = ChatRequest {
-                system: system.clone(),
+                system: self.system.clone(),
                 messages: self.session.history().await?,
                 tools: specs.clone(),
             };
@@ -166,13 +162,11 @@ impl Agent {
 
     /// Compacts the session history and reports progress as events.
     ///
-    /// - `system`: system prompt of the turn.
     /// - `specs`: tool specs of the turn.
     /// - `cancel`: token that aborts the compaction.
     /// - returns: `false` if the turn was cancelled, or `AgentError`.
     async fn compact(
         &mut self,
-        system: &str,
         specs: &[ToolSpec],
         cancel: &CancellationToken,
     ) -> Result<bool, AgentError> {
@@ -182,7 +176,7 @@ impl Agent {
             .compact(
                 &self.deps.llm,
                 &self.deps.prompts,
-                system,
+                &self.system,
                 specs,
                 cancel.clone(),
             )
@@ -359,7 +353,7 @@ mod tests {
     use super::*;
     use crate::config::{LlmSettings, ToolsSettings};
     use crate::session::SessionStore;
-    use crate::testing::{MockLlm, MockReply, open_store, write_prompts};
+    use crate::testing::{MockLlm, MockReply, open_store, test_prompts};
     use crate::types::SessionId;
     use serde_json::json;
     use std::path::PathBuf;
@@ -369,6 +363,8 @@ mod tests {
     use tokio::time::timeout;
 
     const WAIT: Duration = Duration::from_secs(10);
+
+    const SYSTEM: &str = "agent system prompt";
 
     struct Harness {
         dir: TempDir,
@@ -407,7 +403,7 @@ mod tests {
             let (events, rx) = mpsc::channel(256);
             let deps = AgentDeps {
                 llm: Arc::new(LlmClient::new(llm).unwrap()),
-                prompts: Arc::new(write_prompts(&self.dir.path().join("prompts"))),
+                prompts: Arc::new(test_prompts(self.dir.path())),
                 tools: Arc::new(ToolRegistry::new(&ToolsSettings {
                     command_timeout: Duration::from_secs(30),
                 })),
@@ -420,7 +416,7 @@ mod tests {
         fn start(&self, session: Session, llm: &LlmSettings, max_steps: u32) -> Running {
             let id = session.id();
             let (deps, events) = self.deps(llm, max_steps);
-            let (agent, handle) = Agent::new(session, deps);
+            let (agent, handle) = Agent::new(session, SYSTEM.into(), deps);
             Running {
                 id,
                 handle,
@@ -598,12 +594,8 @@ mod tests {
         );
         let requests = mock.requests();
         assert_eq!(requests.len(), 1);
-        assert!(
-            requests[0]["messages"][0]["content"]
-                .as_str()
-                .unwrap()
-                .starts_with("work in ")
-        );
+        assert_eq!(requests[0]["messages"][0]["role"], "system");
+        assert_eq!(requests[0]["messages"][0]["content"], SYSTEM);
         assert!(!requests[0]["tools"].as_array().unwrap().is_empty());
     }
 
@@ -825,9 +817,17 @@ mod tests {
         );
         let requests = mock.requests();
         assert_eq!(requests.len(), 2);
+        let compaction = requests[0]["messages"].as_array().unwrap();
+        assert_eq!(compaction[0]["role"], "system");
+        assert_eq!(compaction[0]["content"], SYSTEM);
+        assert_eq!(
+            compaction.last().unwrap()["content"],
+            test_prompts(h.dir.path()).compaction_prompt()
+        );
         let sent = requests[1]["messages"].as_array().unwrap();
         assert_eq!(sent.len(), 3);
         assert_eq!(sent[0]["role"], "system");
+        assert_eq!(sent[0]["content"], SYSTEM);
         assert_eq!(sent[1]["role"], "user");
         assert!(sent[1]["content"].as_str().unwrap().ends_with("short"));
         assert_eq!(sent[2]["role"], "user");
@@ -911,5 +911,12 @@ mod tests {
         assert_eq!(history.len(), 4);
         assert_eq!(history[0], user("one"));
         assert_eq!(history[2], user("two"));
+        let requests = mock.requests();
+        assert_eq!(requests.len(), 2);
+        assert!(
+            requests
+                .iter()
+                .all(|r| r["messages"][0]["content"] == SYSTEM)
+        );
     }
 }
