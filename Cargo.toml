@@ -1,13 +1,11 @@
-[package]
-name = "tosk"
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
 version = "0.1.0"
 edition = "2024"
 
-[dependencies]
-anyhow = "1.0.105"
-dotenvy = "0.15.7"
-envy = "0.4.2"
-genai = "0.7.5"
-serde = { version = "1.0.229", features = ["derive"] }
-thiserror = "2.0.21"
-tokio = { version = "1.54.1", features = ["full"] }
+[workspace.dependencies]
+tosk-core = { path = "crates/tosk-core" }
+tosk-protocol = { path = "crates/tosk-protocol" }

@@ -1,0 +1,4 @@
+[package]
+name = "toskd"
+version.workspace = true
+edition.workspace = true
