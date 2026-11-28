@@ -1,6 +1,6 @@
 # tosk-protocol
 
-JSON-RPC 2.0 types shared by `toskd` and `tosk`. The crate does no IO and does not depend on `tosk-core`: it has its own copies of the core types, so `tosk` does not pull in `sqlx` and `genai`.
+JSON-RPC 2.0 types shared by `toskd` and `tosk`. The crate does no IO besides reading `TOSK_HOME` and does not depend on `tosk-core`: it has its own copies of the core types, so `tosk` does not pull in `sqlx` and `genai`.
 
 - The copies produce the same JSON as the `tosk-core` types.
 - `toskd` converts core types into protocol types with plain functions. The orphan rule forbids `impl From` there, because both types are foreign to `toskd`.
@@ -8,7 +8,7 @@ JSON-RPC 2.0 types shared by `toskd` and `tosk`. The crate does no IO and does n
 
 ## Transport
 
-- Unix socket. Its path and the daemon lifecycle are described in the `toskd` docs.
+- Unix socket `toskd.sock` in `TOSK_HOME` (see Paths). The daemon lifecycle is described in the `toskd` docs.
 - One message per line: a JSON object followed by `\n`. `serde_json` escapes line breaks inside strings, so a message never spans lines.
 - The client sends only requests. The server sends responses and notifications.
 - `id` is an unsigned integer picked by the client. Batches (JSON arrays) are not supported and get `InvalidRequest`.
@@ -19,10 +19,10 @@ JSON-RPC 2.0 types shared by `toskd` and `tosk`. The crate does no IO and does n
 | Method | `params` | `result` | Errors |
 |---|---|---|---|
 | `session/create` | `{workspace}` | `{session_id}` | `InvalidParams`, `InvalidWorkspace`, `ShuttingDown` |
-| `session/open` | `{session_id}` | `null` | `NotFound`, `Busy`, `ShuttingDown` |
+| `session/open` | `{session_id}` | `null` | `NotFound`, `InvalidWorkspace`, `Busy`, `ShuttingDown` |
 | `session/send` | `{session_id, text}` | `null` | `NotOpen`, `Busy`, `ShuttingDown` |
-| `session/cancel` | `{session_id}` | `null` | `NotOpen` |
-| `session/close` | `{session_id}` | `null` | `NotOpen`, `Busy` |
+| `session/cancel` | `{session_id}` | `null` | `NotOpen`, `ShuttingDown` |
+| `session/close` | `{session_id}` | `null` | `NotOpen` |
 | `session/list` | omitted | `[SessionInfo]` | |
 | `session/history` | `{session_id}` | `[Message]` | `NotFound` |
 
@@ -31,6 +31,9 @@ Any method can also return `Internal`.
 - `workspace` must be an absolute path. A relative path gets `InvalidParams`, because the daemon runs in a different directory than the client.
 - `session/send` returns as soon as the turn has started. The turn result comes in the event stream.
 - `session/cancel` on a session with no running turn does nothing and returns `null`.
+- `session/open` returns `Busy` while the session is loading or being closed. The client can retry.
+- `session/open` returns `InvalidWorkspace` if the stored workspace directory no longer exists.
+- `session/close` responds right away and does not wait until the session is actually closed.
 - `session/history` returns every stored message, including those before compactions. After a compaction the last user message appears twice: once before `compaction` and once right after it. The client hides the repeat that follows a `compaction` message.
 
 ## Subscriptions
@@ -41,8 +44,17 @@ Any method can also return `Internal`.
 - `session/close` unsubscribes the connection. When the last subscriber leaves, `toskd` closes the session in `tosk-core`. A closed connection counts as `session/close` for every session it opened.
 - `session/send`, `session/cancel` and `session/close` work only on sessions this connection has opened. Otherwise they return `NotOpen`.
 - `session/list` and `session/history` work without a subscription.
-- Events are sent only to subscribers and are not replayed. A new subscriber calls `session/history` after `session/open`. If a turn is running at that moment, the client gets only the chunks sent after it subscribed. The full assistant message is in `session/history` once the turn ends.
+- Events are sent only to subscribers and are not replayed.
+- Events can arrive before the `session/open` response, and after the `session/close` response or a failed `session/open`. The client ignores events of sessions it has not opened or has already closed.
+- If the connection ends (EOF or read error), every subscription of that connection is gone. The client connects again, starting the daemon if needed (see `toskd` docs), calls `session/open` for its sessions and reloads `session/history`.
 - If the agent of a session dies, subscribers get `turn_failed` and the session is gone from `tosk-core`. The next `session/send` returns `NotOpen`, and the client has to call `session/open` again.
+
+## Drawing a session
+
+- `session/history` is the source of truth. Events are only a live preview of the running turn.
+- After `session/open` the client draws `session/history`. Events that arrive later are drawn below it as a preview.
+- On every `turn_*` event the client drops the preview and reloads `session/history`.
+- This covers two cases. First, a client that joins in the middle of a turn misses the start of the answer, and the reload fills it in. Second, the agent stores the assistant message before `turn_finished` is sent, so a fresh `session/history` can already hold text whose chunks are still on the way. The reload removes the duplicate.
 
 ## Events
 
@@ -63,11 +75,19 @@ The server sends every event as a `session/event` notification. Its `params` is 
 - Events of one session arrive in the order `tosk-core` produced them.
 - Every turn ends with exactly one `turn_*` event.
 
+## Paths
+
+![paths](./classes/paths.png)
+
+- `home()` returns `TOSK_HOME` if it is set and not empty, otherwise `~/.tosk`, or `None` if the home directory is unknown. A relative `TOSK_HOME` is made absolute against the current directory (`std::path::absolute`), because `toskd` changes its directory into it.
+- `SOCKET` (`toskd.sock`), `LOCK` (`toskd.lock`) and `LOG` (`toskd.log`) are file names inside it.
+- Both `tosk` and `toskd` use these, so they always agree on the socket path.
+
 ## Errors
 
 | Code | Name | When |
 |---|---|---|
-| -32700 | `ParseError` | the line is not valid JSON; the response `id` is `null` |
+| -32700 | `ParseError` | the line is not valid JSON |
 | -32600 | `InvalidRequest` | valid JSON but not a request: missing `jsonrpc: "2.0"`, `id` or `method`, or a batch |
 | -32601 | `MethodNotFound` | unknown `method` |
 | -32602 | `InvalidParams` | `params` do not match the method |
@@ -79,6 +99,10 @@ The server sends every event as a `session/event` notification. Its `params` is 
 | -32005 | `InvalidWorkspace` | `SessionError::InvalidWorkspace` |
 
 `message` holds the error text. `data` is never sent.
+
+- `Request::parse` reads the line into `serde_json::Value` first. If that fails, the error is `ParseError`. If the value is not a valid `Request`, the error is `InvalidRequest`.
+- The error response echoes `id` when the line had a numeric `id`, and uses `null` otherwise. `ParseError` always has `id: null`.
+- `MethodNotFound` and `InvalidParams` come from a valid `Request`, so their responses always carry its `id`.
 
 ## Examples
 
@@ -110,12 +134,13 @@ Request, response and notification envelopes.
 
 ![rpc](./classes/rpc.png)
 
-- `toskd` reads a line into `Request`, then turns it into `ClientRequest` with `from_request`. Unknown `method` gives `MethodNotFound`, and bad `params` give `InvalidParams`.
+- `toskd` reads a line with `Request::parse`, then turns it into `ClientRequest` with `from_request`. Unknown `method` gives `MethodNotFound`, and bad `params` give `InvalidParams`.
+- A missing `params` reads as `null`. `into_request` leaves `params` out when it is `null` (`session/list`), because JSON-RPC 2.0 allows only an object, an array, or no `params` at all.
 - `tosk` builds a request with `ClientRequest::into_request` and reads every line as `ServerMessage`.
 - `Response` carries `result` as a raw `serde_json::Value`. The client knows which method it called and decodes the value itself: `CreateResult` for `session/create`, `Vec<SessionInfo>` for `session/list`, `Vec<Message>` for `session/history`, `()` for the rest.
 
 ### types
 
-Copies of the `tosk-core` types.
+Copies of the `tosk-core` types. Enum variants and `ToolStatus` values are `snake_case`, the same as in `tosk-core`.
 
 ![types](./classes/types.png)

@@ -1,0 +1,61 @@
+@startuml subscriptions
+!theme plain
+skinparam shadowing false
+hide footbox
+
+title toskd: open, events, close
+
+participant "connection A" as A
+participant "connection B" as B
+participant hub
+participant "close task" as task
+participant "tosk-core" as core
+
+== open ==
+B -> hub ++ : Subscribe(B, session)
+break session is Closing, or B is unknown
+  hub --> B : false
+  B -> B : respond Busy
+end
+hub -> hub : add B to subscribers
+hub --> B -- : true
+B -> core ++ : open(session)
+break error
+  core --> B : RuntimeError
+  B ->> hub : Unsubscribe(B, session)
+  B -> B : respond mapped error
+end
+core --> B -- : ok
+B -> B : opened += session, respond null
+
+== events ==
+core ->> hub : Event
+hub -> hub : serialize session/event once
+loop each subscriber
+  hub ->> A : try_send(line)
+  hub ->> B : try_send(line)
+end
+alt queue of B is full
+  hub -> hub : remove B from every session,\ndrop B's queue sender
+  hub -> B : cancel kill token
+  B -> B : writer stops at once,\nreader stops after current request
+  B ->> hub : Unregister(B)
+  hub -> hub : remove B from every session again
+end
+
+== close ==
+A ->> hub : Unsubscribe(A, session)
+note right : also for every opened session\nwhen A disconnects (Unregister)
+hub -> hub : remove A
+alt subscribers left
+  hub -> hub : keep Open
+else no subscribers
+  hub -> hub : state = Closing
+  hub ->> task ** : spawn
+  loop while Busy, every 100 ms
+    task -> core : close(session)
+  end
+  task -->> hub : finished (Ok / NotActive / ShuttingDown)
+  hub -> hub : remove session
+end
+@enduml

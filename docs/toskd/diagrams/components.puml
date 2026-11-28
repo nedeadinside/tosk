@@ -1,0 +1,41 @@
+@startuml components
+!theme plain
+skinparam shadowing false
+skinparam componentStyle uml2
+skinparam nodesep 60
+skinparam ranksep 50
+
+title toskd: components
+
+component toskd {
+  portin " " as pSock
+  portout " " as pHome
+
+  component main
+  component home
+  component hub
+  component "connection" as conn
+  component convert
+}
+
+component "tosk-core" as core
+interface "Unix socket\nJSON-RPC" as ISock
+interface "TOSK_HOME" as IHome
+
+ISock -down- pSock
+pSock -- main : accept
+pHome --( IHome
+
+main ..> home : prepare
+home -- pHome : dir, lock, socket
+main --> conn : spawn per client
+main --> hub : spawn
+main ..> core : start, shutdown
+conn ..> core : create, open, send,\ncancel, list, history
+conn --> hub : register, subscribe,\nunsubscribe, unregister
+hub ..> core : close (spawned task)
+core ..> hub : Events
+hub ..> conn : outbound lines
+conn ..> convert
+hub ..> convert
+@enduml

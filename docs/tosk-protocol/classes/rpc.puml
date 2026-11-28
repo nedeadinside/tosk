@@ -3,15 +3,16 @@
 
 title tosk-protocol::rpc
 
-class Version <<unit, serde>> {
-  {field} serialized as "2.0"
+class Version <<unit, manual serde>> {
+  {field} serialized as "2.0", rejects anything else
 }
 
 class Request <<struct, serde>> {
   +jsonrpc: Version
   +id: u64
   +method: String
-  +params: serde_json::Value
+  {field} +params: serde_json::Value (default, skip if null)
+  +{static} parse(line: &str) -> Result<Request, Response>
 }
 
 enum ClientRequest {
@@ -51,7 +52,7 @@ class Response <<struct, serde>> {
   +{static} err(id: Option<u64>, error: RpcError) -> Response
 }
 
-enum Outcome <<serde>> {
+enum Outcome <<serde, rename_all = lowercase>> {
   {field} Result(serde_json::Value)
   {field} Error(RpcError)
 }
@@ -81,7 +82,7 @@ class Notification <<struct, serde>> {
   +{static} event(event: Event) -> Notification
 }
 
-enum ServerNotification <<serde, tag = method>> {
+enum ServerNotification <<serde, tag = method, content = params>> {
   {field} Event(Event) as "session/event"
 }
 
@@ -94,6 +95,7 @@ class SessionId <<types>>
 class Event <<types>>
 
 Request *-- Version
+Request ..> Response : parse error
 ClientRequest ..> Request : into / from
 ClientRequest *-- CreateParams
 ClientRequest *-- SessionParams
