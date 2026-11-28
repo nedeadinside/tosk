@@ -1,0 +1,856 @@
+use std::collections::HashMap;
+use std::future::Future;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use tokio::sync::{mpsc, oneshot};
+use tokio::task::{self, JoinError, JoinSet};
+use tokio_util::sync::CancellationToken;
+
+use crate::agent::{Agent, AgentDeps, AgentHandle, RunRequest};
+use crate::config::{ConfigError, Settings};
+use crate::llm::{LlmClient, LlmError};
+use crate::prompts::{PromptError, Prompts};
+use crate::session::{Session, SessionError, SessionStore};
+use crate::tools::ToolRegistry;
+use crate::types::{Event, EventKind, SessionId};
+
+const CONTROL_CAPACITY: usize = 64;
+
+const AGENT_EVENTS_CAPACITY: usize = 256;
+
+#[derive(Clone)]
+pub struct Runtime {
+    control: mpsc::Sender<Command>,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum RuntimeError {
+    #[error("runtime config: {0}")]
+    Config(#[from] ConfigError),
+    #[error("runtime prompt: {0}")]
+    Prompt(#[from] PromptError),
+    #[error("runtime llm: {0}")]
+    Llm(#[from] LlmError),
+    #[error("runtime session: {0}")]
+    Session(#[from] SessionError),
+    #[error("session is not active")]
+    NotActive,
+    #[error("session is busy")]
+    Busy,
+    #[error("runtime is shutting down")]
+    ShuttingDown,
+}
+
+type Reply<T> = oneshot::Sender<Result<T, RuntimeError>>;
+
+enum Command {
+    Create {
+        workspace: PathBuf,
+        reply: Reply<SessionId>,
+    },
+    Open {
+        id: SessionId,
+        reply: Reply<SessionId>,
+    },
+    Send {
+        id: SessionId,
+        text: String,
+        reply: Reply<()>,
+    },
+    Cancel {
+        id: SessionId,
+        reply: Reply<()>,
+    },
+    Close {
+        id: SessionId,
+        reply: Reply<()>,
+    },
+    Shutdown {
+        reply: oneshot::Sender<()>,
+    },
+    Loaded {
+        id: SessionId,
+        result: Result<Session, SessionError>,
+        reply: Reply<SessionId>,
+    },
+}
+
+enum SessionState {
+    Loading,
+    Idle(AgentHandle),
+    Running(AgentHandle, CancellationToken),
+    Closing(Option<Reply<()>>),
+}
+
+struct RuntimeActor {
+    store: Arc<SessionStore>,
+    deps: AgentDeps,
+    sessions: HashMap<SessionId, SessionState>,
+    agents: JoinSet<()>,
+    task_ids: HashMap<task::Id, SessionId>,
+    control: mpsc::Receiver<Command>,
+    loaded: mpsc::WeakSender<Command>,
+    agent_events: mpsc::Receiver<Event>,
+    events: mpsc::Sender<Event>,
+    shutdown: Vec<oneshot::Sender<()>>,
+    shutting_down: bool,
+}
+
+impl Runtime {
+    /// Starts the runtime with settings loaded from the environment.
+    ///
+    /// - `events`: channel that receives session events.
+    /// - returns: `Runtime` or `RuntimeError`.
+    pub async fn start(events: mpsc::Sender<Event>) -> Result<Runtime, RuntimeError> {
+        Self::start_with(Settings::load()?, events).await
+    }
+
+    /// Starts the runtime with the given settings.
+    ///
+    /// - `settings`: runtime settings.
+    /// - `events`: channel that receives session events.
+    /// - returns: `Runtime` or `RuntimeError`.
+    pub async fn start_with(
+        settings: Settings,
+        events: mpsc::Sender<Event>,
+    ) -> Result<Runtime, RuntimeError> {
+        let llm = LlmClient::new(&settings.llm)?;
+        let prompts = Prompts::new(&settings.prompts)?;
+        let store = SessionStore::open(&settings.session).await?;
+        let tools = ToolRegistry::new(&settings.tools);
+        let (agent_tx, agent_events) = mpsc::channel(AGENT_EVENTS_CAPACITY);
+        let (control_tx, control) = mpsc::channel(CONTROL_CAPACITY);
+        let actor = RuntimeActor {
+            store: Arc::new(store),
+            deps: AgentDeps {
+                llm: Arc::new(llm),
+                prompts: Arc::new(prompts),
+                tools: Arc::new(tools),
+                settings: settings.agent,
+                events: agent_tx,
+            },
+            sessions: HashMap::new(),
+            agents: JoinSet::new(),
+            task_ids: HashMap::new(),
+            control,
+            loaded: control_tx.downgrade(),
+            agent_events,
+            events,
+            shutdown: Vec::new(),
+            shutting_down: false,
+        };
+        tokio::spawn(actor.run());
+        Ok(Runtime {
+            control: control_tx,
+        })
+    }
+
+    /// Creates a new session in a workspace and activates it.
+    ///
+    /// - `workspace`: workspace directory path.
+    /// - returns: `SessionId` or `RuntimeError`.
+    pub async fn create(&self, workspace: PathBuf) -> Result<SessionId, RuntimeError> {
+        self.call(|reply| Command::Create { workspace, reply })
+            .await
+    }
+
+    /// Activates a stored session.
+    ///
+    /// - `id`: session id.
+    /// - returns: `SessionId` or `RuntimeError`.
+    pub async fn open(&self, id: SessionId) -> Result<SessionId, RuntimeError> {
+        self.call(|reply| Command::Open { id, reply }).await
+    }
+
+    /// Sends a user message to an active session.
+    ///
+    /// - `id`: session id.
+    /// - `text`: user message.
+    /// - returns: unit or `RuntimeError`.
+    pub async fn send(&self, id: SessionId, text: String) -> Result<(), RuntimeError> {
+        self.call(|reply| Command::Send { id, text, reply }).await
+    }
+
+    /// Cancels the running turn of a session.
+    ///
+    /// - `id`: session id.
+    /// - returns: unit or `RuntimeError`.
+    pub async fn cancel(&self, id: SessionId) -> Result<(), RuntimeError> {
+        self.call(|reply| Command::Cancel { id, reply }).await
+    }
+
+    /// Closes an active session.
+    ///
+    /// - `id`: session id.
+    /// - returns: unit or `RuntimeError`.
+    pub async fn close(&self, id: SessionId) -> Result<(), RuntimeError> {
+        self.call(|reply| Command::Close { id, reply }).await
+    }
+
+    /// Stops the runtime and waits until it has finished.
+    pub async fn shutdown(&self) {
+        let (reply, done) = oneshot::channel();
+        if self.control.send(Command::Shutdown { reply }).await.is_ok() {
+            let _ = done.await;
+        }
+    }
+
+    /// Sends a command to the actor and waits for its reply.
+    ///
+    /// - `command`: builds the command around its reply sender.
+    /// - returns: reply value or `RuntimeError`.
+    async fn call<T>(&self, command: impl FnOnce(Reply<T>) -> Command) -> Result<T, RuntimeError> {
+        let (reply, result) = oneshot::channel();
+        self.control
+            .send(command(reply))
+            .await
+            .map_err(|_| RuntimeError::ShuttingDown)?;
+        result.await.unwrap_or(Err(RuntimeError::ShuttingDown))
+    }
+}
+
+impl RuntimeActor {
+    /// Handles commands, agent events and agent exits until shutdown completes.
+    async fn run(mut self) {
+        let mut control_open = true;
+        loop {
+            tokio::select! {
+                biased;
+                command = self.control.recv(), if control_open => match command {
+                    Some(command) => self.handle(command),
+                    None => {
+                        control_open = false;
+                        self.begin_shutdown();
+                    }
+                },
+                Some(event) = self.agent_events.recv() => self.forward(event).await,
+                Some(joined) = self.agents.join_next_with_id(), if !self.agents.is_empty() => {
+                    self.joined(joined).await;
+                }
+                else => break,
+            }
+            if self.shutting_down && self.sessions.is_empty() {
+                break;
+            }
+        }
+        self.store.close().await;
+        for reply in self.shutdown.drain(..) {
+            let _ = reply.send(());
+        }
+    }
+
+    /// Dispatches one command.
+    ///
+    /// - `command`: command to handle.
+    fn handle(&mut self, command: Command) {
+        match command {
+            Command::Create { workspace, reply } => {
+                if self.shutting_down {
+                    let _ = reply.send(Err(RuntimeError::ShuttingDown));
+                    return;
+                }
+                let id = SessionId::new();
+                let store = self.store.clone();
+                self.spawn_load(id, reply, async move { store.create(id, workspace).await });
+            }
+            Command::Open { id, reply } => self.open(id, reply),
+            Command::Send { id, text, reply } => {
+                let result = if self.shutting_down {
+                    Err(RuntimeError::ShuttingDown)
+                } else {
+                    self.send(id, text)
+                };
+                let _ = reply.send(result);
+            }
+            Command::Cancel { id, reply } => {
+                let _ = reply.send(self.cancel(id));
+            }
+            Command::Close { id, reply } => self.close(id, reply),
+            Command::Shutdown { reply } => {
+                self.shutdown.push(reply);
+                self.begin_shutdown();
+            }
+            Command::Loaded { id, result, reply } => self.loaded(id, result, reply),
+        }
+    }
+
+    /// Starts loading a session in a background task.
+    ///
+    /// - `id`: session id.
+    /// - `reply`: caller reply sender.
+    /// - `load`: future that creates or loads the session.
+    fn spawn_load<F>(&mut self, id: SessionId, reply: Reply<SessionId>, load: F)
+    where
+        F: Future<Output = Result<Session, SessionError>> + Send + 'static,
+    {
+        let Some(control) = self.loaded.upgrade() else {
+            let _ = reply.send(Err(RuntimeError::ShuttingDown));
+            return;
+        };
+        self.sessions.insert(id, SessionState::Loading);
+        tokio::spawn(async move {
+            let result = load.await;
+            let _ = control.send(Command::Loaded { id, result, reply }).await;
+        });
+    }
+
+    /// Handles an open request.
+    ///
+    /// - `id`: session id.
+    /// - `reply`: caller reply sender.
+    fn open(&mut self, id: SessionId, reply: Reply<SessionId>) {
+        if self.shutting_down {
+            let _ = reply.send(Err(RuntimeError::ShuttingDown));
+            return;
+        }
+        match self.sessions.get(&id) {
+            Some(SessionState::Idle(_) | SessionState::Running(..)) => {
+                let _ = reply.send(Ok(id));
+            }
+            Some(SessionState::Loading | SessionState::Closing(_)) => {
+                let _ = reply.send(Err(RuntimeError::Busy));
+            }
+            None => {
+                let store = self.store.clone();
+                self.spawn_load(id, reply, async move { store.load(id).await });
+            }
+        }
+    }
+
+    /// Activates a session whose loading has finished.
+    ///
+    /// - `id`: session id.
+    /// - `result`: loaded session or `SessionError`.
+    /// - `reply`: caller reply sender.
+    fn loaded(
+        &mut self,
+        id: SessionId,
+        result: Result<Session, SessionError>,
+        reply: Reply<SessionId>,
+    ) {
+        if self.shutting_down {
+            self.sessions.remove(&id);
+            let _ = reply.send(Err(RuntimeError::ShuttingDown));
+            return;
+        }
+        match result {
+            Ok(session) => {
+                let (agent, handle) = Agent::new(session, self.deps.clone());
+                let task = self.agents.spawn(agent.run());
+                self.task_ids.insert(task.id(), id);
+                self.sessions.insert(id, SessionState::Idle(handle));
+                let _ = reply.send(Ok(id));
+            }
+            Err(e) => {
+                self.sessions.remove(&id);
+                let _ = reply.send(Err(e.into()));
+            }
+        }
+    }
+
+    /// Starts a turn in an idle session.
+    ///
+    /// - `id`: session id.
+    /// - `text`: user message.
+    /// - returns: unit or `RuntimeError`.
+    fn send(&mut self, id: SessionId, text: String) -> Result<(), RuntimeError> {
+        let Some(state) = self.sessions.get_mut(&id) else {
+            return Err(RuntimeError::NotActive);
+        };
+        let SessionState::Idle(handle) = state else {
+            return Err(RuntimeError::Busy);
+        };
+        let cancel = CancellationToken::new();
+        let request = RunRequest {
+            text,
+            cancel: cancel.clone(),
+        };
+        if handle.run(request).is_err() {
+            self.sessions.remove(&id);
+            self.task_ids.retain(|_, session| *session != id);
+            return Err(RuntimeError::NotActive);
+        }
+        *state = SessionState::Running(handle.clone(), cancel);
+        Ok(())
+    }
+
+    /// Cancels the running turn of a session.
+    ///
+    /// - `id`: session id.
+    /// - returns: unit or `RuntimeError`.
+    fn cancel(&mut self, id: SessionId) -> Result<(), RuntimeError> {
+        if self.shutting_down {
+            return Ok(());
+        }
+        match self.sessions.get(&id) {
+            None => Err(RuntimeError::NotActive),
+            Some(SessionState::Running(_, cancel)) => {
+                cancel.cancel();
+                Ok(())
+            }
+            Some(_) => Ok(()),
+        }
+    }
+
+    /// Handles a close request.
+    ///
+    /// - `id`: session id.
+    /// - `reply`: caller reply sender.
+    fn close(&mut self, id: SessionId, reply: Reply<()>) {
+        if self.shutting_down {
+            let _ = reply.send(Err(RuntimeError::ShuttingDown));
+            return;
+        }
+        match self.sessions.get_mut(&id) {
+            None => {
+                let _ = reply.send(Err(RuntimeError::NotActive));
+            }
+            Some(SessionState::Loading | SessionState::Closing(_)) => {
+                let _ = reply.send(Err(RuntimeError::Busy));
+            }
+            Some(state) => {
+                if let SessionState::Running(_, cancel) = state {
+                    cancel.cancel();
+                }
+                *state = SessionState::Closing(Some(reply));
+            }
+        }
+    }
+
+    /// Closes every active session without a caller reply.
+    fn begin_shutdown(&mut self) {
+        self.shutting_down = true;
+        for state in self.sessions.values_mut() {
+            match state {
+                SessionState::Idle(_) => *state = SessionState::Closing(None),
+                SessionState::Running(_, cancel) => {
+                    cancel.cancel();
+                    *state = SessionState::Closing(None);
+                }
+                SessionState::Loading | SessionState::Closing(_) => {}
+            }
+        }
+    }
+
+    /// Updates session state for a turn event and forwards the event.
+    ///
+    /// - `event`: event from an agent.
+    async fn forward(&mut self, event: Event) {
+        let turn_over = matches!(
+            event.kind,
+            EventKind::TurnFinished | EventKind::TurnCancelled | EventKind::TurnFailed(_)
+        );
+        if turn_over
+            && let Some(state) = self.sessions.get_mut(&event.session_id)
+            && let SessionState::Running(handle, _) = state
+        {
+            *state = SessionState::Idle(handle.clone());
+        }
+        let _ = self.events.send(event).await;
+    }
+
+    /// Removes the session of an exited agent task.
+    ///
+    /// - `joined`: task id or the error of a failed task.
+    async fn joined(&mut self, joined: Result<(task::Id, ()), JoinError>) {
+        let (task, reason) = match joined {
+            Ok((task, ())) => (task, "agent task exited"),
+            Err(e) => (e.id(), "agent task panicked"),
+        };
+        let Some(id) = self.task_ids.remove(&task) else {
+            return;
+        };
+        match self.sessions.remove(&id) {
+            Some(SessionState::Closing(Some(reply))) => {
+                let _ = reply.send(Ok(()));
+            }
+            Some(SessionState::Closing(None)) | None => {}
+            Some(SessionState::Idle(_) | SessionState::Running(..)) => {
+                let event = Event {
+                    session_id: id,
+                    kind: EventKind::TurnFailed(reason.into()),
+                };
+                let _ = self.events.send(event).await;
+            }
+            Some(SessionState::Loading) => {
+                self.sessions.insert(id, SessionState::Loading);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::{AgentSettings, PromptsSettings, SessionSettings, ToolsSettings};
+    use crate::testing::{MockLlm, MockReply, write_prompts};
+    use crate::types::Message;
+    use std::time::{Duration, Instant};
+    use tempfile::TempDir;
+    use tokio::task::JoinHandle;
+    use tokio::time::timeout;
+
+    const WAIT: Duration = Duration::from_secs(10);
+
+    struct Harness {
+        dir: TempDir,
+        workspace: PathBuf,
+        runtime: Runtime,
+        events: mpsc::UnboundedReceiver<Event>,
+        drain: JoinHandle<()>,
+    }
+
+    fn settings(dir: &TempDir, mock: &MockLlm) -> Settings {
+        Settings {
+            llm: mock.settings(),
+            prompts: PromptsSettings {
+                dir: dir.path().join("prompts"),
+            },
+            session: SessionSettings {
+                db_path: dir.path().join("tosk.db"),
+                busy_timeout: Duration::from_secs(5),
+                compaction_threshold: 0.5,
+                tail_tokens: 10,
+            },
+            agent: AgentSettings { max_steps: 10 },
+            tools: ToolsSettings {
+                command_timeout: Duration::from_secs(30),
+            },
+        }
+    }
+
+    async fn harness(mock: &MockLlm) -> Harness {
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = dir.path().join("ws");
+        std::fs::create_dir(&workspace).unwrap();
+        write_prompts(&dir.path().join("prompts"));
+        let (tx, mut rx) = mpsc::channel(4);
+        let (out, events) = mpsc::unbounded_channel();
+        let drain = tokio::spawn(async move {
+            while let Some(event) = rx.recv().await {
+                let _ = out.send(event);
+            }
+        });
+        let runtime = timeout(WAIT, Runtime::start_with(settings(&dir, mock), tx))
+            .await
+            .unwrap()
+            .unwrap();
+        Harness {
+            dir,
+            workspace,
+            runtime,
+            events,
+            drain,
+        }
+    }
+
+    fn turn_over(kind: &EventKind) -> bool {
+        matches!(
+            kind,
+            EventKind::TurnFinished | EventKind::TurnCancelled | EventKind::TurnFailed(_)
+        )
+    }
+
+    impl Harness {
+        async fn create(&self) -> SessionId {
+            timeout(WAIT, self.runtime.create(self.workspace.clone()))
+                .await
+                .unwrap()
+                .unwrap()
+        }
+
+        async fn send(&self, id: SessionId, text: &str) -> Result<(), RuntimeError> {
+            timeout(WAIT, self.runtime.send(id, text.into()))
+                .await
+                .unwrap()
+        }
+
+        async fn wait_for(&mut self, done: impl Fn(&Event) -> bool) -> Vec<Event> {
+            let mut out = Vec::new();
+            loop {
+                let event = timeout(WAIT, self.events.recv()).await.unwrap().unwrap();
+                let matched = done(&event);
+                out.push(event);
+                if matched {
+                    return out;
+                }
+            }
+        }
+
+        async fn turn(&mut self, id: SessionId) -> Vec<EventKind> {
+            let events = self
+                .wait_for(|e| e.session_id == id && turn_over(&e.kind))
+                .await;
+            assert!(events.iter().all(|e| e.session_id == id));
+            events.into_iter().map(|e| e.kind).collect()
+        }
+
+        async fn shutdown(&self) {
+            timeout(WAIT, self.runtime.shutdown()).await.unwrap();
+        }
+    }
+
+    async fn wait_requests(mock: &MockLlm, count: usize) {
+        timeout(WAIT, async {
+            while mock.requests().len() < count {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+    }
+
+    fn chunks(events: &[EventKind]) -> String {
+        events
+            .iter()
+            .filter_map(|kind| match kind {
+                EventKind::Chunk(text) => Some(text.as_str()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn start_fails_without_prompt_files() {
+        let mock = MockLlm::start(vec![]).await;
+        let dir = tempfile::tempdir().unwrap();
+        let (tx, _rx) = mpsc::channel(4);
+        let result = timeout(WAIT, Runtime::start_with(settings(&dir, &mock), tx))
+            .await
+            .unwrap();
+        assert!(matches!(result, Err(RuntimeError::Prompt(_))));
+    }
+
+    #[tokio::test]
+    async fn start_fails_on_bad_endpoint() {
+        let mock = MockLlm::start(vec![]).await;
+        let dir = tempfile::tempdir().unwrap();
+        write_prompts(&dir.path().join("prompts"));
+        let mut settings = settings(&dir, &mock);
+        settings.llm.endpoint = "not a url".into();
+        let (tx, _rx) = mpsc::channel(4);
+        let result = timeout(WAIT, Runtime::start_with(settings, tx))
+            .await
+            .unwrap();
+        assert!(matches!(result, Err(RuntimeError::Llm(_))));
+    }
+
+    #[tokio::test]
+    async fn send_streams_chunks_and_finishes() {
+        let mock = MockLlm::start(vec![MockReply::Text("hello".into())]).await;
+        let mut h = harness(&mock).await;
+        let id = h.create().await;
+
+        h.send(id, "hi").await.unwrap();
+        let events = h.turn(id).await;
+        assert_eq!(chunks(&events), "hello");
+        assert_eq!(events.last(), Some(&EventKind::TurnFinished));
+
+        h.send(id, "again").await.unwrap();
+        let events = h.turn(id).await;
+        assert_eq!(chunks(&events), "done");
+        assert_eq!(events.last(), Some(&EventKind::TurnFinished));
+        h.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn send_while_running_is_busy_and_cancel_recovers() {
+        let mock = MockLlm::start(vec![MockReply::Hang]).await;
+        let mut h = harness(&mock).await;
+        let id = h.create().await;
+
+        h.send(id, "wait").await.unwrap();
+        wait_requests(&mock, 1).await;
+        assert!(matches!(h.send(id, "more").await, Err(RuntimeError::Busy)));
+        timeout(WAIT, h.runtime.cancel(id)).await.unwrap().unwrap();
+        assert_eq!(h.turn(id).await, vec![EventKind::TurnCancelled]);
+
+        h.send(id, "again").await.unwrap();
+        assert_eq!(h.turn(id).await.last(), Some(&EventKind::TurnFinished));
+        h.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn unknown_session_is_not_active() {
+        let mock = MockLlm::start(vec![]).await;
+        let h = harness(&mock).await;
+        let id = SessionId::new();
+
+        assert!(matches!(
+            h.send(id, "hi").await,
+            Err(RuntimeError::NotActive)
+        ));
+        let cancel = timeout(WAIT, h.runtime.cancel(id)).await.unwrap();
+        assert!(matches!(cancel, Err(RuntimeError::NotActive)));
+        let close = timeout(WAIT, h.runtime.close(id)).await.unwrap();
+        assert!(matches!(close, Err(RuntimeError::NotActive)));
+        h.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn create_with_invalid_workspace_fails() {
+        let mock = MockLlm::start(vec![]).await;
+        let h = harness(&mock).await;
+
+        let result = timeout(WAIT, h.runtime.create(h.dir.path().join("missing")))
+            .await
+            .unwrap();
+        assert!(matches!(
+            result,
+            Err(RuntimeError::Session(SessionError::InvalidWorkspace))
+        ));
+        let started = Instant::now();
+        h.shutdown().await;
+        assert!(started.elapsed() < Duration::from_secs(2));
+    }
+
+    #[tokio::test]
+    async fn open_active_session_returns_same_id() {
+        let mock = MockLlm::start(vec![]).await;
+        let h = harness(&mock).await;
+        let id = h.create().await;
+
+        let opened = timeout(WAIT, h.runtime.open(id)).await.unwrap().unwrap();
+        assert_eq!(opened, id);
+        let unknown = timeout(WAIT, h.runtime.open(SessionId::new()))
+            .await
+            .unwrap();
+        assert!(matches!(
+            unknown,
+            Err(RuntimeError::Session(SessionError::NotFound))
+        ));
+        h.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn close_then_open_restores_session() {
+        let mock = MockLlm::start(vec![]).await;
+        let mut h = harness(&mock).await;
+        let id = h.create().await;
+        h.send(id, "first").await.unwrap();
+        h.turn(id).await;
+
+        timeout(WAIT, h.runtime.close(id)).await.unwrap().unwrap();
+        assert!(matches!(
+            h.send(id, "x").await,
+            Err(RuntimeError::NotActive)
+        ));
+        let opened = timeout(WAIT, h.runtime.open(id)).await.unwrap().unwrap();
+        assert_eq!(opened, id);
+        h.send(id, "second").await.unwrap();
+        assert_eq!(h.turn(id).await.last(), Some(&EventKind::TurnFinished));
+        h.shutdown().await;
+
+        let settings = settings(&h.dir, &mock);
+        let store = Arc::new(
+            timeout(WAIT, SessionStore::open(&settings.session))
+                .await
+                .unwrap()
+                .unwrap(),
+        );
+        let session = timeout(WAIT, store.load(id)).await.unwrap().unwrap();
+        let history = timeout(WAIT, session.history()).await.unwrap().unwrap();
+        assert_eq!(history.len(), 4);
+        assert_eq!(
+            history[2],
+            Message::User {
+                text: "second".into()
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn close_during_running_turn_cancels_it() {
+        let mock = MockLlm::start(vec![MockReply::Hang]).await;
+        let mut h = harness(&mock).await;
+        let id = h.create().await;
+        h.send(id, "wait").await.unwrap();
+        wait_requests(&mock, 1).await;
+
+        timeout(WAIT, h.runtime.close(id)).await.unwrap().unwrap();
+        assert_eq!(h.turn(id).await, vec![EventKind::TurnCancelled]);
+        assert!(matches!(
+            h.send(id, "x").await,
+            Err(RuntimeError::NotActive)
+        ));
+        h.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn sessions_run_turns_in_parallel() {
+        let mock = MockLlm::start(vec![MockReply::Hang]).await;
+        let mut h = harness(&mock).await;
+        let slow = h.create().await;
+        let fast = h.create().await;
+
+        h.send(slow, "wait").await.unwrap();
+        wait_requests(&mock, 1).await;
+        h.send(fast, "hi").await.unwrap();
+        assert_eq!(h.turn(fast).await.last(), Some(&EventKind::TurnFinished));
+
+        timeout(WAIT, h.runtime.cancel(slow))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(h.turn(slow).await, vec![EventKind::TurnCancelled]);
+        h.send(slow, "again").await.unwrap();
+        h.send(fast, "again").await.unwrap();
+        let mut finished = Vec::new();
+        for _ in 0..2 {
+            let events = h.wait_for(|e| turn_over(&e.kind)).await;
+            let last = events.last().unwrap();
+            assert_eq!(last.kind, EventKind::TurnFinished);
+            finished.push(last.session_id);
+        }
+        finished.sort_by_key(|id| id.0);
+        let mut expected = vec![slow, fast];
+        expected.sort_by_key(|id| id.0);
+        assert_eq!(finished, expected);
+        h.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn shutdown_with_running_session_finishes() {
+        let mock = MockLlm::start(vec![MockReply::Hang]).await;
+        let mut h = harness(&mock).await;
+        let id = h.create().await;
+        h.send(id, "wait").await.unwrap();
+        wait_requests(&mock, 1).await;
+
+        let started = Instant::now();
+        h.shutdown().await;
+        assert!(started.elapsed() < Duration::from_secs(2));
+        assert_eq!(h.turn(id).await, vec![EventKind::TurnCancelled]);
+
+        let create = timeout(WAIT, h.runtime.create(h.workspace.clone()))
+            .await
+            .unwrap();
+        assert!(matches!(create, Err(RuntimeError::ShuttingDown)));
+        timeout(WAIT, h.drain).await.unwrap().unwrap();
+
+        let settings = settings(&h.dir, &mock);
+        let store = timeout(WAIT, SessionStore::open(&settings.session))
+            .await
+            .unwrap()
+            .unwrap();
+        timeout(WAIT, store.close()).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn dropping_runtime_stops_actor() {
+        let mock = MockLlm::start(vec![]).await;
+        let h = harness(&mock).await;
+        h.create().await;
+
+        let Harness {
+            runtime,
+            mut events,
+            drain,
+            ..
+        } = h;
+        drop(runtime);
+        timeout(WAIT, drain).await.unwrap().unwrap();
+        assert!(timeout(WAIT, events.recv()).await.unwrap().is_none());
+    }
+}
