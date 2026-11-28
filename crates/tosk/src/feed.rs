@@ -253,7 +253,7 @@ pub fn default_folded(block: &Block) -> bool {
 /// - `text`: source text.
 /// - `cols`: column limit.
 /// - returns: the cut text.
-fn cut(text: &str, cols: usize) -> String {
+pub fn cut(text: &str, cols: usize) -> String {
     let mut out = String::new();
     for c in clean(text, false).chars() {
         out.push(c);
