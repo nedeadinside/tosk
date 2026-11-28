@@ -2428,6 +2428,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "tosk-dev"
+version = "0.1.0"
+dependencies = [
+ "tokio",
+ "tosk-core",
+]
+
+[[package]]
 name = "tosk-protocol"
 version = "0.1.0"
 
