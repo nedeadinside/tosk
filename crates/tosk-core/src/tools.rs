@@ -9,6 +9,7 @@ use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 
 use crate::config::{Dirs, ToolsSettings};
+use crate::session::{Backups, SessionError};
 use crate::types::{ToolCall, ToolResult, ToolSpec, ToolStatus};
 
 mod fs;
@@ -45,6 +46,7 @@ pub trait Tool: Send + Sync {
 pub struct ToolContext {
     pub workspace: PathBuf,
     pub cancel: CancellationToken,
+    pub backups: Option<Backups>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -57,6 +59,8 @@ pub enum ToolError {
     Timeout,
     #[error("cancelled")]
     Cancelled,
+    #[error("backup failed: {0}")]
+    Backup(SessionError),
 }
 
 impl ToolRegistry {
@@ -234,6 +238,7 @@ mod tests {
         ToolContext {
             workspace: workspace.to_path_buf(),
             cancel: CancellationToken::new(),
+            backups: None,
         }
     }
 

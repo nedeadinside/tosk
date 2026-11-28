@@ -122,6 +122,7 @@ mod tests {
             ctx: ToolContext {
                 workspace: ws.clone(),
                 cancel: CancellationToken::new(),
+                backups: None,
             },
             _tmp: tmp,
             home,

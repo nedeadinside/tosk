@@ -115,7 +115,7 @@ impl Agent {
         text: String,
         cancel: &CancellationToken,
     ) -> Result<TurnOutcome, AgentError> {
-        self.session.append(Message::User { text }).await?;
+        let message = self.session.append(Message::User { text }).await?;
         let specs = self.deps.tools.specs();
         for _ in 0..self.deps.settings.max_steps {
             if cancel.is_cancelled() {
@@ -153,7 +153,7 @@ impl Agent {
             if calls.is_empty() {
                 return Ok(TurnOutcome::Finished);
             }
-            if !self.call_tools(&calls, cancel).await? {
+            if !self.call_tools(&calls, message, cancel).await? {
                 return Ok(TurnOutcome::Cancelled);
             }
         }
@@ -229,16 +229,19 @@ impl Agent {
     /// Runs tool calls in order and stores their results.
     ///
     /// - `calls`: tool calls from the last assistant message.
+    /// - `message`: `messages.id` of the user message of the turn.
     /// - `cancel`: token that aborts the calls.
     /// - returns: `false` if the turn was cancelled, or `AgentError`.
     async fn call_tools(
         &mut self,
         calls: &[ToolCall],
+        message: i64,
         cancel: &CancellationToken,
     ) -> Result<bool, AgentError> {
         let ctx = ToolContext {
             workspace: self.session.workspace().to_path_buf(),
             cancel: cancel.clone(),
+            backups: Some(self.session.backups(message)),
         };
         for (i, call) in calls.iter().enumerate() {
             if cancel.is_cancelled() {
@@ -354,7 +357,7 @@ mod tests {
     use crate::config::{LlmSettings, ToolsSettings};
     use crate::session::SessionStore;
     use crate::testing::{MockLlm, MockReply, open_store, test_dirs, test_prompts};
-    use crate::types::SessionId;
+    use crate::types::{RewindMode, SessionId};
     use serde_json::json;
     use std::path::PathBuf;
     use std::time::{Duration, Instant};
@@ -661,6 +664,40 @@ mod tests {
         assert!(sent.iter().any(|m| m["role"] == "tool"
             && m["tool_call_id"] == "c1"
             && m["content"] == "wrote 5 bytes to a.txt"));
+    }
+
+    #[tokio::test]
+    async fn tool_writes_are_backed_up_per_turn() {
+        let h = harness().await;
+        let write = |id: &str, content: &str| ToolCall {
+            id: id.into(),
+            name: "write_file".into(),
+            args: json!({"path": "a.txt", "content": content}),
+        };
+        let mock = MockLlm::start(vec![
+            MockReply::ToolCalls(vec![write("c1", "one")]),
+            MockReply::Text("first".into()),
+            MockReply::ToolCalls(vec![write("c2", "two")]),
+            MockReply::Text("second".into()),
+        ])
+        .await;
+        let mut agent = h.start(h.session().await, &mock.settings(), 10);
+
+        agent.send("first");
+        agent.turn_events().await;
+        agent.send("second");
+        agent.turn_events().await;
+
+        let path = std::fs::canonicalize(&h.workspace).unwrap().join("a.txt");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "two");
+        let mut session = h.store.load(agent.id).await.unwrap();
+        let rewound = session.rewind(4, RewindMode::Files).await.unwrap();
+        assert_eq!(rewound.text, "second");
+        assert_eq!(rewound.files, vec![path.clone()]);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "one");
+        let rewound = session.rewind(0, RewindMode::Files).await.unwrap();
+        assert_eq!(rewound.files, vec![path.clone()]);
+        assert!(!path.exists());
     }
 
     #[tokio::test]

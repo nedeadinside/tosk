@@ -93,6 +93,7 @@ mod tests {
         let ctx = ToolContext {
             workspace: dir.path().to_path_buf(),
             cancel: CancellationToken::new(),
+            backups: None,
         };
         Shell.call(json!({"command": command}), &ctx).await.unwrap()
     }
@@ -133,6 +134,7 @@ mod tests {
         let ctx = ToolContext {
             workspace: dir.path().to_path_buf(),
             cancel: CancellationToken::new(),
+            backups: None,
         };
         let err = Shell.call(json!({"cmd": "ls"}), &ctx).await.unwrap_err();
         assert!(matches!(err, ToolError::InvalidArgs(_)));
