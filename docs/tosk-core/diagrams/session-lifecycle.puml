@@ -9,6 +9,7 @@ boundary API
 participant runtime
 participant agent
 participant session
+participant prompts
 
 API -> runtime ++ : create(workspace) / open(session_id)
 break session is active
@@ -19,13 +20,18 @@ break session is loading / closing, or shutting down
 end
 runtime -> runtime : new session_id (create only),\nstate = Loading
 runtime ->> session : create(session_id, workspace) / load(session_id)
-session -->> runtime : Loaded(session handle | error)
 break session not found / invalid workspace
+  session -->> runtime : Loaded(error)
   runtime -> runtime : remove state
   runtime --> API : error
 end
+runtime ->> prompts : system_prompt(workspace)
+prompts -> prompts : built-in or override prompt\n+ AGENTS.md files
+prompts -->> runtime : system prompt
+runtime -> runtime : Loaded(session handle, system prompt)
+note right : all of this runs in the load task,\nnot in the actor
 
-runtime -> agent ** : new(session handle, deps)
+runtime -> agent ** : new(session handle, system prompt, deps)
 runtime -> runtime : spawn agent.run() into JoinSet,\nstate = Idle
 runtime --> API -- : session_id
 

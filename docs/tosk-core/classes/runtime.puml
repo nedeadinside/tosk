@@ -40,7 +40,7 @@ enum Command {
   {field} Cancel { id, reply: Reply<()> }
   {field} Close { id, reply: Reply<()> }
   {field} Shutdown { reply: oneshot::Sender<()> }
-  Loaded { id, result: Result<Session, SessionError>, reply: Reply<SessionId> }
+  {field} Loaded { id, result: Result<(Session, String), SessionError>, reply: Reply<SessionId> }
 }
 
 enum SessionState {

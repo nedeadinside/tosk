@@ -9,7 +9,6 @@ boundary API
 participant runtime
 participant agent
 participant session
-participant prompts
 participant llm
 participant tools
 
@@ -28,8 +27,6 @@ runtime --> API -- : accepted
 activate agent
 agent -> session ++ : append(user message)
 return
-agent -> prompts ++ : get system prompt
-return prompt
 agent -> tools ++ : get tool specs
 return specs
 
@@ -37,12 +34,12 @@ loop until no tool calls or max_steps reached
   agent -> session ++ : over limit?
   return yes / no
   opt over limit
-    ref over API, runtime, agent, session, prompts, llm : compaction
+    ref over API, runtime, agent, session, llm : compaction
   end
   agent -> session ++ : history
   return messages
 
-  agent -> llm ++ : chat request(prompt, messages, specs, cancel token)
+  agent -> llm ++ : chat request(system prompt, messages, specs, cancel token)
   return stream
   loop until stream ends
     agent -> llm ++ : next

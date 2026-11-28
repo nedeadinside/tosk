@@ -4,10 +4,21 @@
 title tosk-core::prompts
 
 class Prompts <<struct>> {
-  -dir: PathBuf
-  +{static} new(settings: &PromptsSettings) -> Result<Self, PromptError>
-  +async system_prompt(&self, workspace: &Path) -> Result<String, PromptError>
-  +async compaction_prompt(&self) -> Result<String, PromptError>
+  -system: String
+  -compaction: String
+  -instructions: InstructionsSettings
+  +{static} new(prompts: &PromptsSettings, instructions: &InstructionsSettings) -> Result<Prompts, PromptError>
+  +async system_prompt(&self, workspace: &Path) -> String
+  +compaction_prompt(&self) -> &str
+  -async instructions(&self, workspace: &Path) -> Vec<(PathBuf, String)>
+}
+
+class "prompts (module)" as module <<functions>> {
+  {static} SYSTEM: &str = include_str!("../prompts/system.md")
+  {static} COMPACTION: &str = include_str!("../prompts/compaction.md")
+  -{static} project_root(workspace: &Path) -> PathBuf
+  -{static} instruction_paths(global: &Path, workspace: &Path) -> Vec<PathBuf>
+  -{static} render(system: &str, workspace: &Path, files: &[(PathBuf, String)], max_bytes: usize) -> String
 }
 
 enum PromptError <<thiserror>> {
@@ -16,8 +27,11 @@ enum PromptError <<thiserror>> {
 }
 
 class PromptsSettings <<config>>
+class InstructionsSettings <<config>>
 
 Prompts ..> PromptsSettings
+Prompts *-- InstructionsSettings
 Prompts ..> PromptError
+Prompts ..> module
 
 @enduml

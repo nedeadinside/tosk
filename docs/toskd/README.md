@@ -30,11 +30,14 @@ One directory holds everything the daemon needs: `TOSK_HOME` if set, otherwise `
 | `toskd.sock` | Unix socket |
 | `toskd.lock` | single-instance lock |
 | `toskd.log` | daemon output, appended by `tosk` when it starts the daemon |
-| `tosk.toml`, `.env`, `prompts/`, `tosk.db` | `tosk-core` config, prompts and database |
+| `config.toml`, `.env` | `tosk-core` config and the API key |
+| `AGENTS.md` | global instructions added to every session (`instructions.global`) |
+| `tosk.db` | sessions database |
+| prompt files | optional, only if `prompts.system` / `prompts.compaction` point here |
 
-- `toskd` creates the directory with mode `0700`, takes the lock, and then changes its working directory to it, all before `Runtime::start`. Relative paths in `tosk.toml` and `.env` therefore resolve against `TOSK_HOME`, and `tosk-core` stays unchanged.
+- `toskd` creates the directory with mode `0700`, takes the lock, and then changes its working directory to it, all before `Runtime::start`. `config.toml`, `.env` and relative paths in the config therefore resolve against `TOSK_HOME`.
 - `tosk` also creates the directory (mode `0700`) before it opens `toskd.log`, so the first start on a clean machine works.
-- Environment variables still override the files. A daemon started by `tosk` inherits the environment of that `tosk` process.
+- Environment variables don't override settings. Only the API key may come from the environment. A daemon started by `tosk` inherits the environment of that `tosk` process, so keep the key in `TOSK_HOME/.env` to get the same result no matter where `tosk` was started.
 - `TOSK_HOME` has to be short enough for a socket path: at most 107 bytes with `/toskd.sock`.
 
 ## Start

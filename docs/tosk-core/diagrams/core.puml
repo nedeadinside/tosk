@@ -40,12 +40,11 @@ runtime ..> config : settings
 runtime --> agent : spawn, run,\ndrop handle
 agent --> runtime : events
 runtime --> session : init, open,\nclose
-runtime --> prompts : init
+runtime --> prompts : init,\nsystem prompt on load
 runtime --> llm : init
 runtime --> tools : init
 
 agent --> session : history,\ncompaction
-agent --> prompts : system prompt
 agent --> llm : chat request
 agent --> tools : tool calls
 session --> llm : summarize

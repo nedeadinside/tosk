@@ -6,6 +6,7 @@ title tosk-core::config
 class Settings <<struct, Deserialize>> {
   +llm: LlmSettings
   +prompts: PromptsSettings
+  +instructions: InstructionsSettings
   +session: SessionSettings
   +agent: AgentSettings
   +tools: ToolsSettings
@@ -15,15 +16,22 @@ class Settings <<struct, Deserialize>> {
 
 class LlmSettings <<struct, Deserialize>> {
   +endpoint: String
-  +api_key: SecretString
   +model: String
+  +api_key_env: String
+  {field} +api_key: SecretString (serde skip, from lookup)
   +temperature: Option<f64>
   +max_tokens: Option<u32>
   +context_window: u32
 }
 
 class PromptsSettings <<struct, Deserialize, Default>> {
-  +dir: PathBuf
+  +system: Option<PathBuf>
+  +compaction: Option<PathBuf>
+}
+
+class InstructionsSettings <<struct, Deserialize, Default>> {
+  +global: PathBuf
+  +max_bytes: usize
 }
 
 class SessionSettings <<struct, Deserialize, Default>> {
@@ -43,11 +51,12 @@ class ToolsSettings <<struct, Deserialize, Default>> {
 enum ConfigError <<thiserror>> {
   {field} Io(std::io::Error)
   {field} Parse(String)
-  {field} Missing(&'static str)
+  {field} Missing(String)
 }
 
 Settings *-- LlmSettings
 Settings *-- PromptsSettings
+Settings *-- InstructionsSettings
 Settings *-- SessionSettings
 Settings *-- AgentSettings
 Settings *-- ToolsSettings

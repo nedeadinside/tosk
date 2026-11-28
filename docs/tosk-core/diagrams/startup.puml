@@ -19,8 +19,8 @@ API -> runtime ** : start
 activate runtime
 
 runtime -> config ++ : load
-config -> config : read Environment
-config -> config : read File system
+config -> config : read config.toml
+config -> config : read API key from Environment or .env
 break invalid config
   config --> runtime : error
   runtime --> API : error
@@ -35,8 +35,8 @@ end
 return
 
 runtime -> prompts ++ : init(settings)
-prompts -> prompts : check prompt files
-break prompt files missing
+prompts -> prompts : take built-in prompts,\nread override files if configured
+break override file missing
   prompts --> runtime : error
   runtime --> API : error
 end

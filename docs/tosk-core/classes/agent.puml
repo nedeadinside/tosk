@@ -5,9 +5,10 @@ title tosk-core::agent
 
 class Agent <<struct>> {
   -session: Session
+  -system: String
   -deps: AgentDeps
   -requests: mpsc::UnboundedReceiver<RunRequest>
-  +{static} new(session: Session, deps: AgentDeps) -> (Agent, AgentHandle)
+  +{static} new(session: Session, system: String, deps: AgentDeps) -> (Agent, AgentHandle)
   +async run(self)
   -async turn(&mut self, text: String, cancel: CancellationToken) -> TurnOutcome
 }
@@ -41,7 +42,6 @@ enum TurnOutcome {
 enum AgentError <<thiserror>> {
   {field} Llm(LlmError)
   {field} Session(SessionError)
-  {field} Prompt(PromptError)
 }
 
 class Session <<session>>
