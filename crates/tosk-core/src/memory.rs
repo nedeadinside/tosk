@@ -30,6 +30,18 @@ pub struct MemorySnapshot {
     pub project: Vec<Note>,
 }
 
+impl Scope {
+    /// Returns the scope name used in tool arguments and results.
+    ///
+    /// - returns: `global` or `project`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Scope::Global => "global",
+            Scope::Project => "project",
+        }
+    }
+}
+
 #[derive(Serialize)]
 struct Header<'a> {
     name: &'a str,
@@ -304,6 +316,8 @@ mod tests {
 
     #[test]
     fn scope_serializes_snake_case() {
+        assert_eq!(Scope::Global.as_str(), "global");
+        assert_eq!(Scope::Project.as_str(), "project");
         assert_eq!(serde_json::to_string(&Scope::Global).unwrap(), "\"global\"");
         assert_eq!(
             serde_json::from_str::<Scope>("\"project\"").unwrap(),

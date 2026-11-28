@@ -253,7 +253,7 @@ mod tests {
     use tokio::sync::mpsc::error::TryRecvError;
     use tokio::time::timeout;
     use tosk_core::config::{
-        AgentSettings, InstructionsSettings, LlmSettings, PromptsSettings, SessionSettings,
+        AgentSettings, Dirs, InstructionsSettings, LlmSettings, PromptsSettings, SessionSettings,
         Settings, ToolsSettings,
     };
     use tosk_core::types::EventKind;
@@ -310,10 +310,20 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let workspace = dir.path().join("ws");
         std::fs::create_dir(&workspace).unwrap();
-        let runtime = timeout(WAIT, Runtime::start_with(settings(&dir), events))
-            .await
-            .unwrap()
-            .unwrap();
+        let runtime = timeout(
+            WAIT,
+            Runtime::start_with(
+                settings(&dir),
+                Dirs {
+                    tosk_home: dir.path().to_path_buf(),
+                    user_home: None,
+                },
+                events,
+            ),
+        )
+        .await
+        .unwrap()
+        .unwrap();
         (dir, workspace, runtime)
     }
 

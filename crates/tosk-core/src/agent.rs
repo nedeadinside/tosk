@@ -353,7 +353,7 @@ mod tests {
     use super::*;
     use crate::config::{LlmSettings, ToolsSettings};
     use crate::session::SessionStore;
-    use crate::testing::{MockLlm, MockReply, open_store, test_prompts};
+    use crate::testing::{MockLlm, MockReply, open_store, test_dirs, test_prompts};
     use crate::types::SessionId;
     use serde_json::json;
     use std::path::PathBuf;
@@ -404,9 +404,12 @@ mod tests {
             let deps = AgentDeps {
                 llm: Arc::new(LlmClient::new(llm).unwrap()),
                 prompts: Arc::new(test_prompts(self.dir.path())),
-                tools: Arc::new(ToolRegistry::new(&ToolsSettings {
-                    command_timeout: Duration::from_secs(30),
-                })),
+                tools: Arc::new(ToolRegistry::new(
+                    &ToolsSettings {
+                        command_timeout: Duration::from_secs(30),
+                    },
+                    &test_dirs(self.dir.path()),
+                )),
                 settings: AgentSettings { max_steps },
                 events,
             };

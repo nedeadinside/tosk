@@ -8,7 +8,7 @@ use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
-use crate::config::{InstructionsSettings, LlmSettings, PromptsSettings, SessionSettings};
+use crate::config::{Dirs, InstructionsSettings, LlmSettings, PromptsSettings, SessionSettings};
 use crate::prompts::Prompts;
 use crate::session::SessionStore;
 use crate::types::{ToolCall, Usage};
@@ -86,6 +86,17 @@ pub(crate) fn test_instructions(dir: &Path) -> InstructionsSettings {
     InstructionsSettings {
         global: dir.join("AGENTS.md"),
         ..InstructionsSettings::default()
+    }
+}
+
+/// Builds directories with the tosk home in a directory and no user home.
+///
+/// - `dir`: tosk home directory.
+/// - returns: `Dirs`.
+pub(crate) fn test_dirs(dir: &Path) -> Dirs {
+    Dirs {
+        tosk_home: dir.to_path_buf(),
+        user_home: None,
     }
 }
 

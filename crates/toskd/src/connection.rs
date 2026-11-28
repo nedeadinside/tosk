@@ -307,7 +307,7 @@ mod tests {
     use tokio::io::Lines;
     use tokio::time::{sleep, timeout};
     use tosk_core::config::{
-        AgentSettings, InstructionsSettings, LlmSettings, PromptsSettings, SessionSettings,
+        AgentSettings, Dirs, InstructionsSettings, LlmSettings, PromptsSettings, SessionSettings,
         Settings, ToolsSettings,
     };
     use tosk_core::types::{Event, EventKind};
@@ -371,10 +371,20 @@ mod tests {
         let workspace = dir.path().join("ws");
         std::fs::create_dir(&workspace).unwrap();
         let (runtime_tx, runtime_rx) = mpsc::channel(256);
-        let runtime = timeout(WAIT, Runtime::start_with(settings(&dir), runtime_tx))
-            .await
-            .unwrap()
-            .unwrap();
+        let runtime = timeout(
+            WAIT,
+            Runtime::start_with(
+                settings(&dir),
+                Dirs {
+                    tosk_home: dir.path().to_path_buf(),
+                    user_home: None,
+                },
+                runtime_tx,
+            ),
+        )
+        .await
+        .unwrap()
+        .unwrap();
         let (events, hub_events, runtime_events) = if manual_events {
             let (tx, rx) = mpsc::channel(256);
             (Some(tx), rx, Some(runtime_rx))
