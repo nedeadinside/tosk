@@ -10,9 +10,10 @@ class Settings <<struct, Deserialize>> {
   +agent: AgentSettings
   +tools: ToolsSettings
   +{static} load() -> Result<Settings, ConfigError>
+  +{static} from_sources(toml: &str, lookup: impl Fn(&str) -> Option<String>) -> Result<Settings, ConfigError>
 }
 
-class LlmSettings <<struct>> {
+class LlmSettings <<struct, Deserialize>> {
   +endpoint: String
   +api_key: SecretString
   +model: String
@@ -21,22 +22,21 @@ class LlmSettings <<struct>> {
   +context_window: u32
 }
 
-class PromptsSettings <<struct>> {
+class PromptsSettings <<struct, Deserialize, Default>> {
   +dir: PathBuf
 }
 
-class SessionSettings <<struct>> {
+class SessionSettings <<struct, Deserialize, Default>> {
   +db_path: PathBuf
   +busy_timeout: Duration
   +compaction_threshold: f32
-  +tail_tokens: u32
 }
 
-class AgentSettings <<struct>> {
+class AgentSettings <<struct, Deserialize, Default>> {
   +max_steps: u32
 }
 
-class ToolsSettings <<struct>> {
+class ToolsSettings <<struct, Deserialize, Default>> {
   +command_timeout: Duration
 }
 

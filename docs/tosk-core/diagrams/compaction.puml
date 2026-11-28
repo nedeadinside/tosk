@@ -16,18 +16,19 @@ activate agent
 agent ->> runtime : event(compaction started)
 runtime ->> API : event(compaction started)
 
-agent -> session ++ : compact(llm, prompts, cancel token)
-session -> session : split(old, tail by tokens)
+agent -> session ++ : compact(llm, prompts, system prompt,\ntool specs, cancel token)
 session -> prompts ++ : get compaction prompt
 return prompt
-session -> llm ++ : chat request(prompt, old messages)
+session -> llm ++ : chat request(system prompt, tool specs,\nfull history + compaction prompt)
 return summary
 break summary failed
   session --> agent : error
   agent ->> runtime : event(compaction failed)
   runtime ->> API : event(compaction failed)
+  agent ->> runtime : event(turn failed / turn cancelled)
+  runtime ->> API : event(turn failed / turn cancelled)
 end
-session -> session : append(compaction message)
+session -> session : append(compaction message,\nlast user message again)
 return ok
 
 agent ->> runtime : event(compaction finished)
