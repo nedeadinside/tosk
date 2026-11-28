@@ -79,7 +79,7 @@ else cancelled
   return
   agent ->> runtime : event(turn cancelled)
   runtime ->> API : event(turn cancelled)
-else llm / database error
+else llm / database / compaction error
   agent -> session ++ : append(partial assistant message,\nfailed tool results)
   return
   agent ->> runtime : event(turn failed)

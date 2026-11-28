@@ -6,6 +6,7 @@ title tosk-core::runtime
 class Runtime <<struct, Clone>> {
   -control: mpsc::Sender<Command>
   +{static} async start(events: mpsc::Sender<Event>) -> Result<Runtime, RuntimeError>
+  +{static} async start_with(settings: Settings, events: mpsc::Sender<Event>) -> Result<Runtime, RuntimeError>
   +async create(&self, workspace: PathBuf) -> Result<SessionId, RuntimeError>
   +async open(&self, id: SessionId) -> Result<SessionId, RuntimeError>
   +async send(&self, id: SessionId, text: String) -> Result<(), RuntimeError>
@@ -21,9 +22,11 @@ class RuntimeActor <<struct>> {
   {field} -agents: JoinSet<()>
   -task_ids: HashMap<task::Id, SessionId>
   -control: mpsc::Receiver<Command>
+  -loaded: mpsc::WeakSender<Command>
   -agent_events: mpsc::Receiver<Event>
   -events: mpsc::Sender<Event>
-  {field} -shutdown: Option<oneshot::Sender<()>>
+  {field} -shutdown: Vec<oneshot::Sender<()>>
+  -shutting_down: bool
   -async run(self)
 }
 
@@ -41,7 +44,7 @@ enum SessionState {
   Loading
   {field} Idle(AgentHandle)
   {field} Running(AgentHandle, CancellationToken)
-  {field} Closing(Reply<()>)
+  {field} Closing(Option<Reply<()>>)
 }
 
 enum RuntimeError <<thiserror>> {
