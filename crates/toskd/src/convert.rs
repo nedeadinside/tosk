@@ -28,7 +28,9 @@ pub fn session_info(info: core_types::SessionInfo) -> proto::SessionInfo {
     proto::SessionInfo {
         id: session_id(info.id),
         workspace: info.workspace,
+        title: info.title,
         created_at: info.created_at,
+        updated_at: info.updated_at,
     }
 }
 
@@ -219,18 +221,37 @@ mod tests {
     }
 
     #[test]
+    fn session_info_converts_title_and_updated_at() {
+        let info = core_types::SessionInfo {
+            id: core_id(),
+            workspace: "/w".into(),
+            title: Some("fix the build".into()),
+            created_at: 1700000000,
+            updated_at: 1700000060,
+        };
+        let converted = session_info(info);
+        assert_eq!(converted.title.as_deref(), Some("fix the build"));
+        assert_eq!(converted.created_at, 1700000000);
+        assert_eq!(converted.updated_at, 1700000060);
+    }
+
+    #[test]
     fn session_info_converts() {
         let info = core_types::SessionInfo {
             id: core_id(),
             workspace: "/home/user/project".into(),
+            title: None,
             created_at: 1700000000,
+            updated_at: 1700000000,
         };
         assert_eq!(
             session_info(info),
             proto::SessionInfo {
                 id: proto_id(),
                 workspace: "/home/user/project".into(),
+                title: None,
                 created_at: 1700000000,
+                updated_at: 1700000000,
             }
         );
     }

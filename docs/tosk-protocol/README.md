@@ -124,6 +124,7 @@ Server to client:
 {"jsonrpc":"2.0","method":"session/event","params":{"session_id":"7f0c…","kind":{"type":"chunk","text":"Hel"}}}
 {"jsonrpc":"2.0","method":"session/event","params":{"session_id":"7f0c…","kind":{"type":"tool_started","id":"call_1","name":"read","args":{"path":"a.rs"}}}}
 {"jsonrpc":"2.0","id":2,"result":null}
+{"jsonrpc":"2.0","id":3,"result":[{"id":"7f0c…","workspace":"/home/user/project","title":"hi","created_at":1700000000,"updated_at":1700000005}]}
 {"jsonrpc":"2.0","method":"session/event","params":{"session_id":"7f0c…","kind":{"type":"turn_finished"}}}
 {"jsonrpc":"2.0","id":4,"error":{"code":-32002,"message":"session is busy"}}
 ```

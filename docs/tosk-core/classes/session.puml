@@ -27,7 +27,20 @@ class Session <<struct>> {
   +async history(&self) -> Result<Vec<Message>, SessionError>
   +over_limit(&self, context_window: u32) -> bool
   +async compact(&mut self, llm: &LlmClient, prompts: &Prompts, system: &str, tools: &[ToolSpec], cancel: CancellationToken) -> Result<(), SessionError>
+  -{static} count_tokens(history: &[Message]) -> u32
+  -{static} next_tokens(tokens: u32, msg: &Message) -> u32
   -{static} estimate_tokens(msg: &Message) -> u32
+}
+
+class "session (module)" as module <<functions>> {
+  {static} SCHEMA_VERSION: i64 = 1
+  {static} TITLE_CHARS: usize = 100
+  -async {static} migrate(writer: &SqlitePool) -> Result<(), SessionError>
+  -{static} title(text: &str) -> Option<String>
+  -{static} now() -> i64
+  -{static} encode(msg: &Message) -> Result<(&'static str, String), SessionError>
+  -{static} decode(body: &str) -> Result<Message, SessionError>
+  -async {static} is_dir(path: &Path) -> bool
 }
 
 enum SessionError <<thiserror>> {
@@ -54,5 +67,7 @@ SessionStore ..> Session : creates
 SessionStore ..> SessionError
 SessionStore ..> SessionInfo
 SessionStore ..> Message
+SessionStore ..> module : migrate, title
+Session ..> module : encode, now
 
 @enduml

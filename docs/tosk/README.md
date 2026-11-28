@@ -302,14 +302,14 @@ Popups:
 
 ## Protocol changes
 
-The picker needs a title and the time of the last activity. These fields are not in the code yet; the change to `tosk-core`, `tosk-protocol` and `toskd` comes before the client. `SessionInfo` gets two fields, in `tosk-core` and in `tosk-protocol`:
+The picker needs a title and the time of the last activity, so `SessionInfo` has two fields, in `tosk-core` and in `tosk-protocol`:
 
 | Field | Type | Value |
 |---|---|---|
 | `title` | `Option<String>` | first line of the first user message, trimmed, at most 100 characters; `None` if the session has no user message |
 | `updated_at` | `i64` | unix seconds of the last stored message, `created_at` if there is none |
 
-- `sessions` gets a column `updated_at INTEGER NOT NULL`. `create` sets it to `created_at`. `append` inserts the message and updates `updated_at` in one transaction.
+- `sessions` has a column `updated_at INTEGER NOT NULL`. `create` sets it to `created_at`. `append` inserts the message and updates `updated_at` in one transaction.
 - The schema version is `PRAGMA user_version`. At version 0 with an existing `sessions` table without the column, `SessionStore` runs `ALTER TABLE sessions ADD COLUMN updated_at INTEGER NOT NULL DEFAULT 0` and `UPDATE sessions SET updated_at = created_at`, then sets version 1. A new database gets the column in `CREATE TABLE` and version 1.
 - `title` is read in the list query: `json_extract(body, '$.text')` of the first message with `kind = 'user'`, then cut in Rust.
 - The list order does not change.

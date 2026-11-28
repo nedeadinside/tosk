@@ -736,7 +736,9 @@ mod tests {
             json!([{
                 "id": session.to_string(),
                 "workspace": h.workspace,
+                "title": null,
                 "created_at": created_at,
+                "updated_at": created_at,
             }])
         );
         assert_eq!(c.result("session/history", sid(session)).await, json!([]));
@@ -744,6 +746,26 @@ mod tests {
             c.error_code("session/history", sid(SessionId::new())).await,
             code(ErrorCode::NotFound)
         );
+    }
+
+    #[tokio::test]
+    async fn list_shows_title_and_updated_at_after_send() {
+        let mut h = harness(false).await;
+        let mut c = h.connect();
+        let session = c.create(&h.workspace).await;
+        assert_eq!(
+            c.result(
+                "session/send",
+                json!({"session_id": session.to_string(), "text": "fix the build\nit fails"})
+            )
+            .await,
+            Value::Null
+        );
+        turn_failed(&c.event().await, session);
+        let list = c.result("session/list", Value::Null).await;
+        assert_eq!(list[0]["title"], json!("fix the build"));
+        let created_at = list[0]["created_at"].as_i64().unwrap();
+        assert!(list[0]["updated_at"].as_i64().unwrap() >= created_at);
     }
 
     #[tokio::test]

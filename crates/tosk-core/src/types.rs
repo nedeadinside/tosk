@@ -52,7 +52,9 @@ impl FromStr for SessionId {
 pub struct SessionInfo {
     pub id: SessionId,
     pub workspace: PathBuf,
+    pub title: Option<String>,
     pub created_at: i64,
+    pub updated_at: i64,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
