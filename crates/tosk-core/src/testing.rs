@@ -105,7 +105,12 @@ pub(crate) fn test_dirs(dir: &Path) -> Dirs {
 /// - `dir`: directory of the global `AGENTS.md`.
 /// - returns: `Prompts`.
 pub(crate) fn test_prompts(dir: &Path) -> Prompts {
-    Prompts::new(&PromptsSettings::default(), &test_instructions(dir)).unwrap()
+    Prompts::new(
+        &PromptsSettings::default(),
+        &test_instructions(dir),
+        &test_dirs(dir),
+    )
+    .unwrap()
 }
 
 /// Opens a session store with its database in a directory.

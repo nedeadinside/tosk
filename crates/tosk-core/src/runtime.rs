@@ -123,7 +123,7 @@ impl Runtime {
         events: mpsc::Sender<Event>,
     ) -> Result<Runtime, RuntimeError> {
         let llm = LlmClient::new(&settings.llm)?;
-        let prompts = Prompts::new(&settings.prompts, &settings.instructions)?;
+        let prompts = Prompts::new(&settings.prompts, &settings.instructions, &dirs)?;
         let store = Arc::new(SessionStore::open(&settings.session).await?);
         let tools = ToolRegistry::new(&settings.tools, &dirs);
         let (agent_tx, agent_events) = mpsc::channel(AGENT_EVENTS_CAPACITY);
@@ -691,9 +691,16 @@ mod tests {
             }
         }
         let workspace = std::fs::canonicalize(&workspace).unwrap();
-        assert_eq!(
-            mock.requests()[0]["messages"][0]["content"],
-            format!("custom in {}", workspace.display())
+        let system = mock.requests()[0]["messages"][0]["content"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert!(
+            system.starts_with(&format!(
+                "custom in {}\n\n# Memory\n\n",
+                workspace.display()
+            )),
+            "{system}"
         );
         timeout(WAIT, runtime.shutdown()).await.unwrap();
     }
@@ -706,6 +713,12 @@ mod tests {
         std::fs::write(h.workspace.join("AGENTS.md"), "old rule").unwrap();
         let id = h.create().await;
         std::fs::write(h.workspace.join("AGENTS.md"), "new rule").unwrap();
+        let skill = h.workspace.join(".agents/skills/pdf");
+        std::fs::create_dir_all(&skill).unwrap();
+        std::fs::write(skill.join("SKILL.md"), "---\ndescription: Read PDFs\n---\n").unwrap();
+        crate::memory::write(&h.dir.path().join("memory"), "pref", "short answers", "x")
+            .await
+            .unwrap();
 
         let system = |index: usize| {
             mock.requests()[index]["messages"][0]["content"]
@@ -719,6 +732,8 @@ mod tests {
         assert!(first.contains("global rule"));
         assert!(first.contains("old rule"));
         assert!(!first.contains("new rule"));
+        assert!(!first.contains("# Skills"));
+        assert!(first.contains("## Global\n\n(no notes)"));
         h.send(id, "second").await.unwrap();
         h.turn(id).await;
         assert_eq!(system(1), first);
@@ -731,6 +746,8 @@ mod tests {
         assert!(reopened.contains("global rule"));
         assert!(reopened.contains("new rule"));
         assert!(!reopened.contains("old rule"));
+        assert!(reopened.contains("- pdf: Read PDFs"));
+        assert!(reopened.contains("## Global\n\n- pref: short answers"));
         h.shutdown().await;
     }
 
