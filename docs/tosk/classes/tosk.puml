@@ -1,0 +1,216 @@
+@startuml tosk
+!include style.iuml
+
+title tosk
+
+class App <<struct>> {
+  -tabs: Vec<Tab>
+  -current: usize
+  -launch_dir: PathBuf
+  -next_tab: TabId
+  -next_id: u64
+  -pending: HashMap<u64, Pending>
+  -connected: bool
+  -focus: Focus
+  -popup: Option<Popup>
+  -flash: Option<Flash>
+  -last_ctrl_c: Option<Instant>
+  -files: HashMap<PathBuf, Vec<String>>
+  +new(launch_dir: PathBuf) -> App
+  +update(&mut self, event: AppEvent, now: Instant) -> Vec<Effect>
+  +dirty(&self) -> bool
+}
+
+class Tab <<struct>> {
+  +id: TabId
+  +session: Option<SessionId>
+  +workspace: PathBuf
+  +title: Option<String>
+  +state: TabState
+  +unseen: bool
+  +failed: bool
+  +running_since: Option<Instant>
+  +compacting: bool
+  +history: Vec<Message>
+  +preview: Vec<PreviewItem>
+  +notices: Vec<Anchored>
+  +next_seq: u64
+  +input: TextArea
+  +input_history: Option<usize>
+  +scroll: Option<usize>
+  +cursor: Option<usize>
+  +folds: HashMap<BlockKey, bool>
+  +open_retries: u32
+  +blocks(&self) -> Vec<Block>
+}
+
+enum TabState {
+  Draft
+  Creating
+  Opening
+  Idle
+  Running
+  Disconnected
+}
+
+class PreviewItem <<struct>> {
+  +seq: u64
+  +kind: PreviewKind
+}
+
+enum PreviewKind {
+  {field} User(String)
+  {field} Text(String)
+  Tool { call: ToolCall, result: Option<ToolResult> }
+  {field} Notice(Notice)
+}
+
+class Anchored <<struct>> {
+  +after: usize
+  +notice: Notice
+}
+
+enum Notice {
+  {field} TurnFailed(String)
+  TurnCancelled
+  {field} CompactionFailed(String)
+}
+
+enum Block {
+  {field} User(String)
+  {field} Assistant(String)
+  Tool { call: ToolCall, result: Option<ToolResult> }
+  {field} Compaction(String)
+  {field} Notice(Notice)
+}
+
+enum BlockKey {
+  {field} Call(String)
+  {field} Message(usize)
+}
+
+enum Pending {
+  Create { tab: TabId, text: String }
+  Open { tab: TabId }
+  Send { tab: TabId, text: String }
+  History { tab: TabId, upto: u64 }
+  List
+  Cancel
+  Close
+}
+
+enum AppEvent {
+  {field} Key(KeyEvent)
+  {field} Mouse(MouseEvent)
+  {field} Paste(String)
+  Resize
+  {field} Server(ServerMessage)
+  Disconnected
+  Connected
+  {field} ConnectFailed(String)
+  Files { workspace: PathBuf, paths: Vec<String> }
+  Tick
+}
+
+enum Effect {
+  {field} Request(Request)
+  {field} Copy(String)
+  {field} ListFiles(PathBuf)
+  Reconnect
+  Quit
+}
+
+enum Focus {
+  Input
+  Feed
+}
+
+enum Popup {
+  Files { matches: Vec<MatchIndices> }
+  Commands { selected: usize }
+  {field} Sessions(Picker)
+  {field} Confirm(Confirm)
+  Help
+}
+
+class Picker <<struct>> {
+  +sessions: Option<Vec<SessionInfo>>
+  +all: bool
+  +query: String
+  +selected: usize
+}
+
+enum Action {
+  Send
+  NewLine
+  Escape
+  NewTab
+  CloseTab
+  PrevTab
+  NextTab
+  {field} GoTab(usize)
+  Sessions
+  Help
+  CtrlC
+  PageUp
+  PageDown
+  FocusFeed
+  FocusInput
+  ...
+  {field} Text(KeyEvent)
+}
+
+class keys <<module>> {
+  +{static} action(event: &Event, focus: Focus, popup: bool) -> Action
+}
+
+class feed <<module>> {
+  +{static} blocks(history: &[Message], notices: &[Anchored], preview: &[PreviewItem]) -> Vec<Block>
+  +{static} render(block: &Block, folded: bool, width: u16) -> Text<'static>
+}
+
+class markdown <<module>> {
+  +{static} render(text: &str, width: u16) -> Text<'static>
+}
+
+class files <<module>> {
+  +{static} list(workspace: &Path) -> Vec<String>
+  +{static} best(query: &str, paths: &[String], limit: usize) -> Vec<MatchIndices>
+}
+
+class daemon <<module>> {
+  +async {static} connect(home: &Path) -> io::Result<UnixStream>
+}
+
+class client <<module>> {
+  +{static} spawn(stream: UnixStream, events: Sender<AppEvent>) -> Sender<String>
+}
+
+class ui <<module>> {
+  +{static} draw(app: &mut App, frame: &mut Frame)
+}
+
+App *-- Tab
+App *-- Pending
+App *-- Focus
+App *-- Popup
+App ..> AppEvent
+App ..> Effect
+Tab *-- TabState
+Tab *-- PreviewItem
+Tab *-- Anchored
+Tab *-- BlockKey
+PreviewItem *-- PreviewKind
+PreviewKind *-- Notice
+Anchored *-- Notice
+Popup *-- Picker
+Block *-- Notice
+Tab ..> feed
+feed ..> Block
+feed ..> markdown
+App ..> files
+App ..> keys
+keys ..> Action
+ui ..> App
+client ..> AppEvent
+@enduml

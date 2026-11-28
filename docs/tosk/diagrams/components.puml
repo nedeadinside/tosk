@@ -1,0 +1,50 @@
+@startuml components
+!theme plain
+skinparam shadowing false
+skinparam componentStyle uml2
+skinparam nodesep 60
+skinparam ranksep 50
+
+title tosk: components
+
+component tosk {
+  portout " " as pSock
+
+  component main
+  component daemon
+  component client
+  component app
+  component tab
+  component feed
+  component markdown
+  component files
+  component keys
+  component ui
+}
+
+component toskd
+component "tosk-protocol" as proto
+interface "Unix socket\nJSON-RPC" as ISock
+interface "terminal" as ITerm
+
+pSock --( ISock
+ISock -- toskd
+
+main ..> daemon : connect
+daemon ..> toskd : spawn if needed
+daemon -- pSock
+main --> client : spawn reader, writer
+client -- pSock : lines
+client ..> main : AppEvent
+main -- ITerm : crossterm events,\ndraw
+main ..> keys : key -> Action
+main ..> app : update(AppEvent) -> Effects
+main ..> ui : draw(App)
+app *-- tab
+app ..> files : list, match
+tab ..> feed : blocks
+feed ..> markdown
+ui ..> feed : block text
+client ..> proto
+app ..> proto
+@enduml
