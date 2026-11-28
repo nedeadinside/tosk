@@ -35,6 +35,7 @@ Any method can also return `Internal`.
 - `session/open` returns `Busy` while the session is loading or being closed. The client can retry.
 - `session/open` returns `InvalidWorkspace` if the stored workspace directory no longer exists.
 - `session/close` responds right away and does not wait until the session is actually closed.
+- `session/list` returns sessions with the newest activity first. `title` is the first line of the first user message, trimmed, at most 100 characters, or `null` if the session has no user message. `created_at` and `updated_at` are unix seconds; `updated_at` is the time of the last stored message, or `created_at` if there is none.
 - `session/history` returns every stored message, including those before compactions. After a compaction the last user message appears twice: once before `compaction` and once right after it. The client hides the repeat that follows a `compaction` message.
 
 ## Subscriptions

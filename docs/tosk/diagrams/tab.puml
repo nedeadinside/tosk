@@ -1,0 +1,27 @@
+@startuml tab
+!theme plain
+skinparam shadowing false
+
+title tosk: tab states
+
+[*] --> Draft : start, Alt+T
+[*] --> Opening : picker Enter\n/ session/open
+Draft --> Creating : Enter\n/ session/create
+Creating --> Running : create ok\n/ session/send ok,\nno turn_* meanwhile
+Creating --> Draft : create error\n/ flash, text back
+Creating --> Idle : send error\n/ flash, text back
+Idle --> Opening : send NotOpen\n/ session/open, resend once
+Opening --> Disconnected : connection lost
+Opening --> Opening : Busy\n/ retry in 200 ms
+Opening --> Idle : open ok\n/ session/history
+Opening --> [*] : NotFound, InvalidWorkspace,\nBusy 25 times / flash
+Idle --> Running : send ok,\nany session event
+Running --> Idle : turn_*\n/ session/history upto
+Idle --> Disconnected : connection lost
+Running --> Disconnected : connection lost
+Creating --> Draft : connection lost
+Disconnected --> Opening : reconnected\n/ session/open
+Idle --> [*] : Alt+W\n/ session/close
+Running --> [*] : Alt+W, confirmed\n/ session/close
+Draft --> [*] : Alt+W
+@enduml

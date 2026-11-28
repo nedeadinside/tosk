@@ -10,7 +10,9 @@ class SessionId <<struct, Copy, Eq, Hash, serde>> {
 class SessionInfo <<struct, serde>> {
   +id: SessionId
   +workspace: PathBuf
+  +title: Option<String>
   +created_at: i64
+  +updated_at: i64
 }
 
 enum Message <<serde, tag = type, snake_case>> {

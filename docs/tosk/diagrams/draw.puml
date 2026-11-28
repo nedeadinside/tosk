@@ -1,0 +1,25 @@
+@startuml draw
+!theme plain
+skinparam shadowing false
+hide footbox
+
+title tosk: drawing a tab
+
+participant "tab" as T
+participant toskd
+
+T -> toskd ++ : session/open {session_id}
+toskd ->> T : session/event chunk (n = 1)
+note left : preview: [1 assistant]
+toskd --> T -- : null
+T -> toskd ++ : session/history
+toskd --> T -- : [Message]
+note left : history replaced,\npreview kept
+toskd ->> T : chunk, tool_started, tool_finished (n = 2..4)
+toskd ->> T : turn_failed (n = 5)
+note left : notice added to preview,\nstate Idle
+T -> toskd ++ : session/history, upto = 6
+toskd ->> T : chunk of a newer turn (n = 6)
+toskd --> T -- : [Message]
+note left : history replaced,\nitems 1..5 dropped, notice anchored\nafter the last message,\nitem 6 stays
+@enduml

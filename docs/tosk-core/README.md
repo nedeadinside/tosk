@@ -129,6 +129,8 @@ Layout:
 - Compaction does nothing if history has only the last user message (after an optional summary) or no user message at all.
 - Token count of a session is the last `usage` reported by `llm` plus a rough estimate (chars / 4) for messages after it. It is recalculated on `load` and after compaction.
 - Old messages stay in the database, but history is read starting from the last compaction.
+- `list` returns `SessionInfo` with `title` and `updated_at` for the session picker of `tosk`. `title` comes from `json_extract(body, '$.text')` of the first message with `kind = 'user'`, then its first line is trimmed and cut to 100 characters in Rust. `updated_at` is a column of `sessions`: `create` sets it to `created_at`, `append` inserts the message and updates it in one transaction. The list order stays by the last message id.
+- The schema version is `PRAGMA user_version`. At version 0 with an existing `sessions` table without `updated_at`, the store runs `ALTER TABLE sessions ADD COLUMN updated_at INTEGER NOT NULL DEFAULT 0` and `UPDATE sessions SET updated_at = created_at`, then sets version 1. A new database gets the column in `CREATE TABLE` and version 1.
 - `list` and `history` read the database directly, not through the actor. `history` returns every stored message of the session, including the ones before compactions, while the model only gets history from the last compaction.
 
 ## Classes

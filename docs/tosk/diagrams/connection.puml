@@ -1,0 +1,15 @@
+@startuml connection
+!theme plain
+skinparam shadowing false
+
+title tosk: connection
+
+[*] --> Connecting : main
+Connecting --> [*] : error\n/ stderr, exit 1
+Connecting --> Connected : ok\n/ terminal setup, loop starts
+Connected --> Reconnecting : EOF, read error\n/ tabs Disconnected, pending dropped
+Reconnecting --> Reconnecting : connect failed\n/ wait 1 s
+Reconnecting --> Connected : connect ok\n/ session/open for every\nnon-Draft tab
+Connected --> [*] : quit\n/ restore terminal, close socket
+Reconnecting --> [*] : quit
+@enduml
