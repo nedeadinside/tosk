@@ -1,0 +1,40 @@
+@startuml memory
+!include style.iuml
+
+title tosk-core::memory
+
+enum Scope <<serde, snake_case>> {
+  Global
+  Project
+}
+
+class Note <<struct>> {
+  +scope: Scope
+  +name: String
+  +description: String
+}
+
+class MemorySnapshot <<struct>> {
+  +project_root: PathBuf
+  +global: Vec<Note>
+  +project: Vec<Note>
+}
+
+class "memory (module)" as module <<functions>> {
+  +{static} dir(dirs: &Dirs, scope: Scope, workspace: &Path) -> PathBuf
+  +{static} project_key(root: &Path) -> String
+  +{static} valid_name(name: &str) -> bool
+  +async {static} list(dir: &Path, scope: Scope) -> Vec<Note>
+  +async {static} snapshot(dirs: &Dirs, workspace: &Path) -> MemorySnapshot
+  +async {static} write(dir: &Path, name: &str, description: &str, content: &str) -> io::Result<()>
+  +async {static} read(dir: &Path, name: &str) -> io::Result<Option<(String, String)>>
+  +async {static} delete(dir: &Path, name: &str) -> io::Result<bool>
+}
+
+class Dirs <<config>>
+
+MemorySnapshot *-- Note
+Note *-- Scope
+module ..> MemorySnapshot
+module ..> Dirs
+@enduml

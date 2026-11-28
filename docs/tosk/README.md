@@ -156,6 +156,8 @@ Folding:
 | `write_file` | `path` and line count | header only | `content` with syntax highlight by file extension | unfolded |
 | `edit_file` | `path` | header only | unified diff of `old` → `new` (`similar`, 3 lines of context), `-` red, `+` green | unfolded |
 | `shell` | first line of `command` | header and the last 3 lines of output once it has finished | the whole output | folded |
+| `memory` | `action scope/name` (`list` shows only the scope) | header only | for `write`: description and content as markdown; otherwise the result | folded |
+| `skill` | `name`, and `/file` if given | header only | the result | folded |
 | other | name and args as compact JSON | header only | args as pretty JSON, then the result | folded |
 
 - Tool output arrives only with `tool_finished`. While a tool runs, its block is the header with a spinner.

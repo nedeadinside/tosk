@@ -22,6 +22,8 @@ component "tosk-core" as core {
   component llm
   component tools
   component config
+  component memory
+  component skills
 }
 
 interface " " as ICore
@@ -50,6 +52,12 @@ agent --> tools : tool calls
 session --> llm : summarize
 session --> prompts : compaction prompt
 
+tools --> memory : memory tool
+tools --> skills : skill tool
+prompts --> memory : snapshot
+prompts --> skills : find
+memory --> pFs : delegate
+skills --> pFs : delegate
 tools --> pEnv : delegate
 llm --> pLlm : delegate
 prompts --> pFs : delegate

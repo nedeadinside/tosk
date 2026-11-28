@@ -6,7 +6,7 @@ title tosk-core::tools
 class ToolRegistry <<struct>> {
   -tools: HashMap<String, Arc<dyn Tool>>
   -timeout: Duration
-  +{static} new(settings: &ToolsSettings) -> Self
+  +{static} new(settings: &ToolsSettings, dirs: &Dirs) -> Self
   +register(&mut self, tool: Arc<dyn Tool>)
   +specs(&self) -> Vec<ToolSpec>
   +async call(&self, call: &ToolCall, ctx: &ToolContext) -> ToolResult
@@ -33,6 +33,13 @@ class ReadFile <<struct>>
 class WriteFile <<struct>>
 class EditFile <<struct>>
 class Shell <<struct>>
+class MemoryTool <<struct>> {
+  -dirs: Dirs
+}
+class SkillTool <<struct>> {
+  -dirs: Dirs
+}
+class Dirs <<config>>
 
 class ToolsSettings <<config>>
 class ToolSpec <<types>>
@@ -44,6 +51,10 @@ Tool <|.. ReadFile
 Tool <|.. WriteFile
 Tool <|.. EditFile
 Tool <|.. Shell
+Tool <|.. MemoryTool
+Tool <|.. SkillTool
+MemoryTool ..> "memory" : write, read,\nlist, delete
+SkillTool ..> "skills" : find, read_file
 ToolRegistry ..> ToolsSettings
 ToolRegistry ..> ToolContext
 ToolRegistry ..> ToolResult
