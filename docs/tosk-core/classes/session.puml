@@ -10,6 +10,8 @@ class SessionStore <<struct>> {
   +{static} async open(settings: &SessionSettings) -> Result<Self, SessionError>
   +async create(self: &Arc<Self>, id: SessionId, workspace: PathBuf) -> Result<Session, SessionError>
   +async load(self: &Arc<Self>, id: SessionId) -> Result<Session, SessionError>
+  +async list(&self) -> Result<Vec<SessionInfo>, SessionError>
+  +async messages(&self, id: SessionId) -> Result<Vec<Message>, SessionError>
   +async close(&self)
 }
 
@@ -41,6 +43,7 @@ class LlmClient <<llm>>
 class Prompts <<prompts>>
 class SessionId <<types>>
 class Message <<types>>
+class SessionInfo <<types>>
 
 SessionStore *-- SessionSettings
 Session ..> LlmClient
@@ -50,5 +53,7 @@ Session *-- SessionId
 Session ..> Message
 SessionStore ..> Session : creates
 SessionStore ..> SessionError
+SessionStore ..> SessionInfo
+SessionStore ..> Message
 
 @enduml
