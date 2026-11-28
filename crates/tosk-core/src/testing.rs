@@ -1,12 +1,16 @@
 use std::collections::VecDeque;
+use std::path::Path;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use secrecy::SecretString;
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
-use crate::config::LlmSettings;
+use crate::config::{LlmSettings, PromptsSettings, SessionSettings};
+use crate::prompts::Prompts;
+use crate::session::SessionStore;
 use crate::types::{ToolCall, Usage};
 
 pub(crate) enum MockReply {
@@ -71,6 +75,35 @@ impl MockLlm {
             context_window: 1000,
         }
     }
+}
+
+/// Writes `system.md` and `compaction.md` into a directory and loads them.
+///
+/// - `dir`: prompts directory, created if absent.
+/// - returns: `Prompts`.
+pub(crate) fn write_prompts(dir: &Path) -> Prompts {
+    std::fs::create_dir_all(dir).unwrap();
+    std::fs::write(dir.join("system.md"), "work in {workspace}").unwrap();
+    std::fs::write(dir.join("compaction.md"), "summarize").unwrap();
+    Prompts::new(&PromptsSettings {
+        dir: dir.to_path_buf(),
+    })
+    .unwrap()
+}
+
+/// Opens a session store with its database in a directory.
+///
+/// - `dir`: directory for the `tosk.db` file.
+/// - `tail_tokens`: tokens kept verbatim by compaction.
+/// - returns: shared `SessionStore`.
+pub(crate) async fn open_store(dir: &Path, tail_tokens: u32) -> Arc<SessionStore> {
+    let settings = SessionSettings {
+        db_path: dir.join("tosk.db"),
+        busy_timeout: Duration::from_secs(5),
+        compaction_threshold: 0.5,
+        tail_tokens,
+    };
+    Arc::new(SessionStore::open(&settings).await.unwrap())
 }
 
 /// Handles one connection: reads a request and writes the next reply.
