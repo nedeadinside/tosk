@@ -82,6 +82,7 @@ pub enum ClientRequest {
     Close(SessionParams),
     List,
     History(SessionParams),
+    Rewind(RewindParams),
 }
 
 impl ClientRequest {
@@ -98,6 +99,7 @@ impl ClientRequest {
             ClientRequest::Close(p) => ("session/close", serde_json::to_value(p)),
             ClientRequest::List => ("session/list", Ok(Value::Null)),
             ClientRequest::History(p) => ("session/history", serde_json::to_value(p)),
+            ClientRequest::Rewind(p) => ("session/rewind", serde_json::to_value(p)),
         };
         Request {
             jsonrpc: Version,
@@ -128,6 +130,7 @@ impl ClientRequest {
                 )),
             },
             "session/history" => decode(params).map(ClientRequest::History),
+            "session/rewind" => decode(params).map(ClientRequest::Rewind),
             _ => Err(RpcError::new(
                 ErrorCode::MethodNotFound,
                 format!("unknown method: {method}"),
@@ -472,6 +475,11 @@ mod tests {
         roundtrip(ClientRequest::Close(SessionParams { session_id: sid() }));
         roundtrip(ClientRequest::List);
         roundtrip(ClientRequest::History(SessionParams { session_id: sid() }));
+        roundtrip(ClientRequest::Rewind(RewindParams {
+            session_id: sid(),
+            index: 2,
+            mode: RewindMode::Conversation,
+        }));
     }
 
     #[test]
@@ -506,6 +514,14 @@ mod tests {
             (
                 ClientRequest::History(SessionParams { session_id: sid() }),
                 "session/history",
+            ),
+            (
+                ClientRequest::Rewind(RewindParams {
+                    session_id: sid(),
+                    index: 0,
+                    mode: RewindMode::All,
+                }),
+                "session/rewind",
             ),
         ];
         for (call, method) in calls {
@@ -669,6 +685,21 @@ mod tests {
     }
 
     #[test]
+    fn rewind_with_bad_params_is_invalid_params() {
+        let cases = [
+            json!({"session_id": ID, "index": -1, "mode": "all"}),
+            json!({"session_id": ID, "index": 0, "mode": "nothing"}),
+            json!({"session_id": ID, "index": 0}),
+            Value::Null,
+        ];
+        for params in cases {
+            let err =
+                ClientRequest::from_request(request("session/rewind", params.clone())).unwrap_err();
+            assert_eq!(err.code, ErrorCode::InvalidParams as i32, "{params}");
+        }
+    }
+
+    #[test]
     fn list_and_history_results_decode() {
         let list = json!([
             {"id": ID, "workspace": "/w", "title": "hi", "created_at": 1, "updated_at": 2}
@@ -786,6 +817,24 @@ mod tests {
                 }),
                 4,
                 r#"{"jsonrpc":"2.0","id":4,"method":"session/send","params":{"session_id":"SID","text":"and now?"}}"#,
+            ),
+            (
+                ClientRequest::Rewind(RewindParams {
+                    session_id: sid(),
+                    index: 0,
+                    mode: RewindMode::All,
+                }),
+                5,
+                r#"{"jsonrpc":"2.0","id":5,"method":"session/rewind","params":{"session_id":"SID","index":0,"mode":"all"}}"#,
+            ),
+            (
+                ClientRequest::Rewind(RewindParams {
+                    session_id: sid(),
+                    index: 1,
+                    mode: RewindMode::Files,
+                }),
+                6,
+                r#"{"jsonrpc":"2.0","id":6,"method":"session/rewind","params":{"session_id":"SID","index":1,"mode":"files"}}"#,
             ),
         ];
         for (call, id, expected) in cases {

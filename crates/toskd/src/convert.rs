@@ -1,7 +1,7 @@
 use tosk_core::RuntimeError;
 use tosk_core::session::SessionError;
 use tosk_core::types as core_types;
-use tosk_protocol::rpc::{ErrorCode, RpcError};
+use tosk_protocol::rpc::{ErrorCode, RewindResult, RpcError};
 use tosk_protocol::types as proto;
 
 /// Converts a core session id into a protocol session id.
@@ -130,6 +130,29 @@ pub fn event(event: core_types::Event) -> proto::Event {
     }
 }
 
+/// Converts a protocol rewind mode into a core rewind mode.
+///
+/// - `mode`: protocol rewind mode.
+/// - returns: core `RewindMode`.
+pub fn core_rewind_mode(mode: proto::RewindMode) -> core_types::RewindMode {
+    match mode {
+        proto::RewindMode::All => core_types::RewindMode::All,
+        proto::RewindMode::Conversation => core_types::RewindMode::Conversation,
+        proto::RewindMode::Files => core_types::RewindMode::Files,
+    }
+}
+
+/// Converts a core rewind result into the `session/rewind` result.
+///
+/// - `rewound`: core rewind result.
+/// - returns: `RewindResult`.
+pub fn rewind_result(rewound: core_types::Rewound) -> RewindResult {
+    RewindResult {
+        text: rewound.text,
+        files: rewound.files,
+    }
+}
+
 /// Maps a runtime error to the protocol error sent to the client.
 ///
 /// - `error`: runtime error.
@@ -141,6 +164,7 @@ pub fn error(error: RuntimeError) -> RpcError {
         RuntimeError::ShuttingDown => ErrorCode::ShuttingDown,
         RuntimeError::Session(SessionError::NotFound) => ErrorCode::NotFound,
         RuntimeError::Session(SessionError::InvalidWorkspace) => ErrorCode::InvalidWorkspace,
+        RuntimeError::Session(SessionError::InvalidIndex) => ErrorCode::InvalidParams,
         _ => ErrorCode::Internal,
     };
     RpcError::new(code, error.to_string())
@@ -396,6 +420,10 @@ mod tests {
             RuntimeError::Session(SessionError::InvalidWorkspace),
             ErrorCode::InvalidWorkspace,
         );
+        check_error(
+            RuntimeError::Session(SessionError::InvalidIndex),
+            ErrorCode::InvalidParams,
+        );
     }
 
     #[test]
@@ -416,6 +444,40 @@ mod tests {
             RuntimeError::Session(SessionError::Llm(LlmError::Http("down".into()))),
             ErrorCode::Internal,
         );
+        check_error(
+            RuntimeError::Session(SessionError::Io(std::io::Error::other("disk"))),
+            ErrorCode::Internal,
+        );
+    }
+
+    #[test]
+    fn rewind_modes_convert() {
+        let modes = [
+            (proto::RewindMode::All, core_types::RewindMode::All),
+            (
+                proto::RewindMode::Conversation,
+                core_types::RewindMode::Conversation,
+            ),
+            (proto::RewindMode::Files, core_types::RewindMode::Files),
+        ];
+        for (from, to) in modes {
+            assert_eq!(core_rewind_mode(from), to);
+        }
+    }
+
+    #[test]
+    fn rewind_result_keeps_text_and_files() {
+        let rewound = core_types::Rewound {
+            text: "hi".into(),
+            files: vec!["/w/a.rs".into(), "/w/b.rs".into()],
+        };
+        assert_eq!(
+            rewind_result(rewound),
+            RewindResult {
+                text: "hi".into(),
+                files: vec!["/w/a.rs".into(), "/w/b.rs".into()],
+            }
+        );
     }
 
     #[test]
@@ -425,5 +487,9 @@ mod tests {
             "runtime session: session not found"
         );
         assert_eq!(super::error(RuntimeError::Busy).message, "session is busy");
+        assert_eq!(
+            super::error(RuntimeError::Session(SessionError::InvalidIndex)).message,
+            "runtime session: invalid message index"
+        );
     }
 }

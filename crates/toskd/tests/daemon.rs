@@ -1,24 +1,19 @@
+use std::collections::VecDeque;
 use std::fs;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{TcpListener, TcpStream};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
-use std::thread::sleep;
+use std::sync::{Arc, Mutex};
+use std::thread::{self, sleep};
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
 const WAIT: Duration = Duration::from_secs(20);
 
-const CONFIG: &str = r#"
-[llm]
-endpoint = "http://127.0.0.1:9/v1/"
-model = "mock"
-api_key_env = "TOSK_TEST_API_KEY"
-
-[session]
-db_path = "tosk.db"
-"#;
+const DEAD_ENDPOINT: &str = "http://127.0.0.1:9/v1/";
 
 struct Client {
     reader: BufReader<UnixStream>,
@@ -27,9 +22,96 @@ struct Client {
     events: Vec<Value>,
 }
 
-fn prepare_home(dir: &Path) {
-    fs::write(dir.join("config.toml"), CONFIG).unwrap();
+fn prepare_home(dir: &Path, endpoint: &str) {
+    let config = format!(
+        "[llm]\nendpoint = \"{endpoint}\"\nmodel = \"mock\"\napi_key_env = \"TOSK_TEST_API_KEY\"\n\n[session]\ndb_path = \"tosk.db\"\n"
+    );
+    fs::write(dir.join("config.toml"), config).unwrap();
     fs::write(dir.join(".env"), "TOSK_TEST_API_KEY=test\n").unwrap();
+}
+
+fn fake_llm(replies: Vec<Vec<Value>>) -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let endpoint = format!("http://{}/v1/", listener.local_addr().unwrap());
+    let replies = Arc::new(Mutex::new(VecDeque::from(replies)));
+    thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(stream) = stream else {
+                return;
+            };
+            let reply = replies.lock().unwrap().pop_front();
+            serve(stream, reply.unwrap_or_else(|| text_reply("done")));
+        }
+    });
+    endpoint
+}
+
+fn serve(mut stream: TcpStream, events: Vec<Value>) {
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 4096];
+    let header_end = loop {
+        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            break pos + 4;
+        }
+        let n = stream.read(&mut chunk).unwrap();
+        if n == 0 {
+            return;
+        }
+        buf.extend_from_slice(&chunk[..n]);
+    };
+    let headers = String::from_utf8_lossy(&buf[..header_end]).to_lowercase();
+    let length: usize = headers
+        .lines()
+        .find_map(|line| line.strip_prefix("content-length:"))
+        .map(|value| value.trim().parse().unwrap())
+        .unwrap_or(0);
+    while buf.len() < header_end + length {
+        let n = stream.read(&mut chunk).unwrap();
+        if n == 0 {
+            return;
+        }
+        buf.extend_from_slice(&chunk[..n]);
+    }
+    let mut out = String::from(
+        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n",
+    );
+    for event in events {
+        out.push_str(&format!("data: {event}\n\n"));
+    }
+    out.push_str("data: [DONE]\n\n");
+    let _ = stream.write_all(out.as_bytes());
+    let _ = stream.shutdown(std::net::Shutdown::Write);
+}
+
+fn chunk(delta: Value, finish: Value) -> Value {
+    json!({
+        "id": "chatcmpl-fake",
+        "object": "chat.completion.chunk",
+        "created": 0,
+        "model": "mock",
+        "choices": [{"index": 0, "delta": delta, "finish_reason": finish}],
+    })
+}
+
+fn text_reply(text: &str) -> Vec<Value> {
+    vec![
+        chunk(json!({"role": "assistant", "content": ""}), Value::Null),
+        chunk(json!({"content": text}), Value::Null),
+        chunk(json!({}), json!("stop")),
+    ]
+}
+
+fn tool_reply(id: &str, name: &str, args: Value) -> Vec<Value> {
+    let call = json!({
+        "index": 0,
+        "id": id,
+        "type": "function",
+        "function": {"name": name, "arguments": args.to_string()},
+    });
+    vec![
+        chunk(json!({"tool_calls": [call]}), Value::Null),
+        chunk(json!({}), json!("tool_calls")),
+    ]
 }
 
 fn toskd(home: &Path) -> Child {
@@ -118,13 +200,36 @@ impl Client {
         }
         self.read().unwrap()
     }
+
+    fn wait_event(&mut self, kind: &str) -> Vec<Value> {
+        let mut seen = Vec::new();
+        loop {
+            let event = self.event();
+            assert_eq!(event["method"], "session/event", "{event}");
+            let done = event["params"]["kind"]["type"] == kind;
+            seen.push(event);
+            if done {
+                return seen;
+            }
+        }
+    }
+}
+
+fn terminate(daemon: &mut Child) {
+    let killed = Command::new("kill")
+        .arg("-TERM")
+        .arg(daemon.id().to_string())
+        .status()
+        .unwrap();
+    assert!(killed.success());
+    assert_eq!(wait_exit(daemon).code(), Some(0));
 }
 
 #[test]
 fn daemon_serves_clients_and_shuts_down_on_sigterm() {
     let home = tempfile::tempdir().unwrap();
     let workspace = tempfile::tempdir().unwrap();
-    prepare_home(home.path());
+    prepare_home(home.path(), DEAD_ENDPOINT);
     let socket = home.path().join("toskd.sock");
     let mut daemon = toskd(home.path());
     let mut client = connect(&socket, &mut daemon);
@@ -143,13 +248,58 @@ fn daemon_serves_clients_and_shuts_down_on_sigterm() {
     assert_eq!(wait_exit(&mut second).code(), Some(2));
     assert!(socket.exists());
 
-    let killed = Command::new("kill")
-        .arg("-TERM")
-        .arg(daemon.id().to_string())
-        .status()
-        .unwrap();
-    assert!(killed.success());
-    assert_eq!(wait_exit(&mut daemon).code(), Some(0));
+    terminate(&mut daemon);
     assert!(!socket.exists());
     assert_eq!(client.read(), None);
+}
+
+#[test]
+fn daemon_rewinds_file_written_by_a_turn() {
+    let home = tempfile::tempdir().unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    let file = fs::canonicalize(workspace.path()).unwrap().join("a.txt");
+    fs::write(&file, "old").unwrap();
+    let endpoint = fake_llm(vec![
+        tool_reply(
+            "call_1",
+            "write_file",
+            json!({"path": "a.txt", "content": "new"}),
+        ),
+        text_reply("written"),
+    ]);
+    prepare_home(home.path(), &endpoint);
+    let socket = home.path().join("toskd.sock");
+    let mut daemon = toskd(home.path());
+    let mut client = connect(&socket, &mut daemon);
+
+    let created = client.call("session/create", json!({"workspace": workspace.path()}));
+    let session = created["session_id"].as_str().unwrap().to_owned();
+    let text = "change a.txt";
+    client.call("session/send", json!({"session_id": session, "text": text}));
+    let events = client.wait_event("turn_finished");
+    assert!(
+        events
+            .iter()
+            .any(|e| e["params"]["kind"]["type"] == "tool_finished"
+                && e["params"]["kind"]["status"] == "ok"),
+        "{events:?}"
+    );
+    assert_eq!(fs::read_to_string(&file).unwrap(), "new");
+    let history = client.call("session/history", json!({"session_id": session}));
+    assert_eq!(history.as_array().unwrap().len(), 4);
+
+    let rewound = client.call(
+        "session/rewind",
+        json!({"session_id": session, "index": 0, "mode": "all"}),
+    );
+
+    assert_eq!(rewound, json!({"text": text, "files": [file]}));
+    let events = client.wait_event("rewound");
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0]["params"]["session_id"], session);
+    assert_eq!(fs::read_to_string(&file).unwrap(), "old");
+    let history = client.call("session/history", json!({"session_id": session}));
+    assert_eq!(history, json!([]));
+
+    terminate(&mut daemon);
 }
