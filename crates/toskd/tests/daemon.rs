@@ -13,11 +13,8 @@ const WAIT: Duration = Duration::from_secs(20);
 const CONFIG: &str = r#"
 [llm]
 endpoint = "http://127.0.0.1:9/v1/"
-api_key = "test"
 model = "mock"
-
-[prompts]
-dir = "prompts"
+api_key_env = "TOSK_TEST_API_KEY"
 
 [session]
 db_path = "tosk.db"
@@ -31,10 +28,8 @@ struct Client {
 }
 
 fn prepare_home(dir: &Path) {
-    fs::write(dir.join("tosk.toml"), CONFIG).unwrap();
-    fs::create_dir(dir.join("prompts")).unwrap();
-    fs::write(dir.join("prompts/system.md"), "work in {workspace}").unwrap();
-    fs::write(dir.join("prompts/compaction.md"), "summarize").unwrap();
+    fs::write(dir.join("config.toml"), CONFIG).unwrap();
+    fs::write(dir.join(".env"), "TOSK_TEST_API_KEY=test\n").unwrap();
 }
 
 fn toskd(home: &Path) -> Child {

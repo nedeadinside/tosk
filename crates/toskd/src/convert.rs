@@ -393,10 +393,6 @@ mod tests {
             RuntimeError::Session(SessionError::Llm(LlmError::Http("down".into()))),
             ErrorCode::Internal,
         );
-        check_error(
-            RuntimeError::Session(SessionError::Prompt(PromptError::Missing("x".into()))),
-            ErrorCode::Internal,
-        );
     }
 
     #[test]

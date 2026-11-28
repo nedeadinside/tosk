@@ -9,7 +9,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::config::SessionSettings;
 use crate::llm::{ChatChunk, ChatRequest, LlmClient, LlmError};
-use crate::prompts::{PromptError, Prompts};
+use crate::prompts::Prompts;
 use crate::types::{Message, SessionId, SessionInfo, ToolSpec};
 
 const READER_CONNECTIONS: u32 = 4;
@@ -57,8 +57,6 @@ pub enum SessionError {
     Db(#[from] sqlx::Error),
     #[error("session llm: {0}")]
     Llm(#[from] LlmError),
-    #[error("session prompt: {0}")]
-    Prompt(#[from] PromptError),
 }
 
 impl SessionStore {
@@ -286,7 +284,7 @@ impl Session {
         }
         let mut messages = history;
         messages.push(Message::User {
-            text: prompts.compaction_prompt().await?,
+            text: prompts.compaction_prompt().to_string(),
         });
         let req = ChatRequest {
             system: system.to_string(),
@@ -404,8 +402,7 @@ async fn is_dir(path: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::PromptsSettings;
-    use crate::testing::{MockLlm, MockReply};
+    use crate::testing::{MockLlm, MockReply, test_prompts};
     use crate::types::{ToolCall, ToolResult, ToolStatus, Usage};
     use serde_json::json;
     use std::time::Duration;
@@ -443,11 +440,7 @@ mod tests {
         }
 
         fn prompts(&self) -> Prompts {
-            let dir = self.dir.path().join("prompts");
-            std::fs::create_dir_all(&dir).unwrap();
-            std::fs::write(dir.join("system.md"), "work in {workspace}").unwrap();
-            std::fs::write(dir.join("compaction.md"), "summarize").unwrap();
-            Prompts::new(&PromptsSettings { dir }).unwrap()
+            test_prompts(self.dir.path())
         }
 
         async fn row_count(&self, id: SessionId) -> i64 {
@@ -768,7 +761,7 @@ mod tests {
         assert!(sent.iter().any(|m| m["content"] == "e".repeat(40)));
         let last = sent.last().unwrap();
         assert_eq!(last["role"], "user");
-        assert_eq!(last["content"], "summarize");
+        assert_eq!(last["content"], f.prompts().compaction_prompt());
         assert!(requests[0].get("tools").is_none());
     }
 
@@ -807,7 +800,10 @@ mod tests {
         let compaction = requests[1]["messages"].as_array().unwrap();
         assert_eq!(compaction.len(), turn.len() + 1);
         assert_eq!(&compaction[..turn.len()], &turn[..]);
-        assert_eq!(compaction[turn.len()]["content"], "summarize");
+        assert_eq!(
+            compaction[turn.len()]["content"],
+            f.prompts().compaction_prompt()
+        );
         assert_eq!(requests[1]["tools"], requests[0]["tools"]);
         assert_eq!(requests[1]["model"], requests[0]["model"]);
     }
@@ -1023,7 +1019,7 @@ mod tests {
         assert_eq!(sent[3]["content"], "e".repeat(40));
         assert_eq!(sent[4]["content"], "g".repeat(40));
         assert_eq!(sent[5]["content"], "h".repeat(40));
-        assert_eq!(sent[6]["content"], "summarize");
+        assert_eq!(sent[6]["content"], f.prompts().compaction_prompt());
 
         session.append(user("last")).await.unwrap();
         expected.push(user("last"));

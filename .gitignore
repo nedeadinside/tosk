@@ -1,5 +1,4 @@
 /target
 .env*
 !.env.example
-/tosk.toml
-/tosk.db*
+/.tosk-dev/

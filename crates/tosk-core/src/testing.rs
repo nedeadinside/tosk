@@ -8,7 +8,7 @@ use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
-use crate::config::{LlmSettings, PromptsSettings, SessionSettings};
+use crate::config::{InstructionsSettings, LlmSettings, PromptsSettings, SessionSettings};
 use crate::prompts::Prompts;
 use crate::session::SessionStore;
 use crate::types::{ToolCall, Usage};
@@ -68,8 +68,9 @@ impl MockLlm {
     pub(crate) fn settings(&self) -> LlmSettings {
         LlmSettings {
             endpoint: self.endpoint.clone(),
-            api_key: SecretString::from("test"),
             model: "mock".into(),
+            api_key_env: "LLM_API_KEY".into(),
+            api_key: SecretString::from("test"),
             temperature: None,
             max_tokens: None,
             context_window: 1000,
@@ -77,18 +78,23 @@ impl MockLlm {
     }
 }
 
-/// Writes `system.md` and `compaction.md` into a directory and loads them.
+/// Builds instructions settings with the global file in a directory.
 ///
-/// - `dir`: prompts directory, created if absent.
+/// - `dir`: directory of the global `AGENTS.md`.
+/// - returns: `InstructionsSettings`.
+pub(crate) fn test_instructions(dir: &Path) -> InstructionsSettings {
+    InstructionsSettings {
+        global: dir.join("AGENTS.md"),
+        ..InstructionsSettings::default()
+    }
+}
+
+/// Builds the built-in prompts with the global instructions file in a directory.
+///
+/// - `dir`: directory of the global `AGENTS.md`.
 /// - returns: `Prompts`.
-pub(crate) fn write_prompts(dir: &Path) -> Prompts {
-    std::fs::create_dir_all(dir).unwrap();
-    std::fs::write(dir.join("system.md"), "work in {workspace}").unwrap();
-    std::fs::write(dir.join("compaction.md"), "summarize").unwrap();
-    Prompts::new(&PromptsSettings {
-        dir: dir.to_path_buf(),
-    })
-    .unwrap()
+pub(crate) fn test_prompts(dir: &Path) -> Prompts {
+    Prompts::new(&PromptsSettings::default(), &test_instructions(dir)).unwrap()
 }
 
 /// Opens a session store with its database in a directory.

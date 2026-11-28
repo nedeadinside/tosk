@@ -17,8 +17,8 @@ agent ->> runtime : event(compaction started)
 runtime ->> API : event(compaction started)
 
 agent -> session ++ : compact(llm, prompts, system prompt,\ntool specs, cancel token)
-session -> prompts ++ : get compaction prompt
-return prompt
+session -> prompts ++ : compaction prompt
+return built-in or override text
 session -> llm ++ : chat request(system prompt, tool specs,\nfull history + compaction prompt)
 return summary
 break summary failed
