@@ -5,6 +5,7 @@ mod daemon;
 mod event;
 mod feed;
 mod files;
+mod keys;
 mod markdown;
 
 #[tokio::main]
