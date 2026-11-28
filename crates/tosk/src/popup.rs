@@ -1,12 +1,14 @@
 use std::path::Path;
 
 use crossterm::event::{KeyCode, KeyEvent};
-use tosk_protocol::types::{SessionId, SessionInfo};
+use tosk_protocol::types::{Message, RewindMode, SessionId, SessionInfo};
 
+use crate::feed::{self, Block};
 use crate::files::{self, Match};
 use crate::keys::Action;
 
 const FILE_MATCHES: usize = 10;
+pub const REWIND_ROWS: usize = 10;
 const MONTHS: [&str; 12] = [
     "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
 ];
@@ -204,6 +206,92 @@ impl Picker {
     }
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub struct RewindPicker {
+    pub items: Vec<(usize, String)>,
+    pub selected: usize,
+    pub top: usize,
+    pub mode: RewindMode,
+}
+
+impl RewindPicker {
+    /// Opens the rewind popup on the user messages of a history.
+    ///
+    /// - `history`: stored messages.
+    /// - `chosen`: history index of the message to choose.
+    /// - returns: the popup.
+    pub fn new(history: &[Message], chosen: Option<usize>) -> Option<RewindPicker> {
+        let items: Vec<(usize, String)> = feed::blocks(history, &[], &[])
+            .into_iter()
+            .filter_map(|b| match b {
+                Block::User {
+                    text,
+                    index: Some(i),
+                } => Some((i, text.lines().next().unwrap_or("").to_string())),
+                _ => None,
+            })
+            .collect();
+        let last = items.len().checked_sub(1)?;
+        let selected = chosen
+            .and_then(|c| items.iter().position(|(i, _)| *i == c))
+            .unwrap_or(last);
+        let mut picker = RewindPicker {
+            top: items.len().saturating_sub(REWIND_ROWS),
+            items,
+            selected,
+            mode: RewindMode::All,
+        };
+        picker.follow();
+        Some(picker)
+    }
+
+    /// Moves the choice one row.
+    ///
+    /// - `down`: direction.
+    pub fn step(&mut self, down: bool) {
+        self.selected = step(self.selected, self.items.len(), down);
+        self.follow();
+    }
+
+    /// Scrolls the list to the chosen row.
+    fn follow(&mut self) {
+        self.top = self
+            .top
+            .min(self.selected)
+            .max((self.selected + 1).saturating_sub(REWIND_ROWS));
+    }
+
+    /// Switches to the next or previous mode.
+    ///
+    /// - `forward`: direction.
+    pub fn switch(&mut self, forward: bool) {
+        self.mode = match (self.mode, forward) {
+            (RewindMode::All, true) | (RewindMode::Files, false) => RewindMode::Conversation,
+            (RewindMode::Conversation, true) | (RewindMode::All, false) => RewindMode::Files,
+            (RewindMode::Files, true) | (RewindMode::Conversation, false) => RewindMode::All,
+        };
+    }
+
+    /// Gives the history index of the chosen message.
+    ///
+    /// - returns: the index.
+    pub fn chosen(&self) -> Option<usize> {
+        self.items.get(self.selected).map(|(i, _)| *i)
+    }
+}
+
+/// Gives the label of a rewind mode.
+///
+/// - `mode`: the mode.
+/// - returns: the label.
+pub fn mode_label(mode: RewindMode) -> &'static str {
+    match mode {
+        RewindMode::All => "conversation and files",
+        RewindMode::Conversation => "conversation",
+        RewindMode::Files => "files",
+    }
+}
+
 /// Finds a just typed `@` that opens the file popup.
 ///
 /// - `line`: input line with the cursor.
@@ -300,13 +388,14 @@ mod tests {
 
     use crossterm::event::{KeyCode, KeyModifiers};
     use serde_json::{Value, json};
-    use tosk_protocol::rpc::{ClientRequest, CreateParams, ErrorCode, SessionParams};
+    use tosk_protocol::rpc::{ClientRequest, CreateParams, ErrorCode, RewindParams, SessionParams};
+    use tosk_protocol::types::{EventKind, ToolCall, ToolResult, ToolStatus};
 
     use super::*;
     use crate::app::{App, Popup};
     use crate::event::{AppEvent, Effect};
-    use crate::feed::PreviewKind;
-    use crate::tab::TabState;
+    use crate::feed::{Anchored, BlockKey, Notice, PreviewItem, PreviewKind};
+    use crate::tab::{Tab, TabState};
     use crate::testing::*;
 
     const NOW: i64 = 1_796_040_000;
@@ -701,5 +790,571 @@ mod tests {
         press(&mut app, KeyCode::Enter);
         assert_eq!(app.popup(), Some(&Popup::Help));
         assert_eq!(text(&app), "");
+    }
+
+    fn user(text: &str) -> Message {
+        Message::User { text: text.into() }
+    }
+
+    fn asst(text: &str) -> Message {
+        Message::Assistant {
+            text: text.into(),
+            tool_calls: vec![],
+            usage: None,
+        }
+    }
+
+    fn compaction(summary: &str) -> Message {
+        Message::Compaction {
+            summary: summary.into(),
+        }
+    }
+
+    fn opened(history: Vec<Message>) -> App {
+        let mut app = app();
+        let now = Instant::now();
+        alt_r(&mut app);
+        app.update(ok(1, json!([info(1, "/w", Some("one"), 2)])), now);
+        press(&mut app, KeyCode::Enter);
+        app.update(ok(2, Value::Null), now);
+        app.update(ok(3, json!(history)), now);
+        assert_eq!(tab(&app).state, TabState::Idle);
+        app
+    }
+
+    fn tab(app: &App) -> &Tab {
+        &app.tabs()[app.current()]
+    }
+
+    fn at(app: &mut App, code: KeyCode, now: Instant) -> Vec<Effect> {
+        app.update(key(code, KeyModifiers::NONE), now)
+    }
+
+    fn flashed(app: &App, now: Instant) -> Option<(String, bool)> {
+        app.flash(now).map(|f| (f.text.clone(), f.error))
+    }
+
+    fn dim(text: &str) -> Option<(String, bool)> {
+        Some((text.into(), false))
+    }
+
+    fn rewinder(app: &App) -> &RewindPicker {
+        match app.popup() {
+            Some(Popup::Rewind(r)) => r,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    fn slash_rewind(app: &mut App, now: Instant) -> Vec<Effect> {
+        typed(app, "/rewind");
+        at(app, KeyCode::Enter, now)
+    }
+
+    fn rewind_of(index: usize, mode: RewindMode) -> ClientRequest {
+        ClientRequest::Rewind(RewindParams {
+            session_id: sid(1),
+            index,
+            mode,
+        })
+    }
+
+    fn history_of() -> ClientRequest {
+        ClientRequest::History(SessionParams { session_id: sid(1) })
+    }
+
+    const WORKING: &str = "agent is working, esc to cancel";
+
+    #[test]
+    fn esc_double_press_opens_rewind() {
+        let mut app = opened(vec![user("a"), asst("x")]);
+        let t0 = Instant::now();
+        let fx = at(&mut app, KeyCode::Esc, t0);
+        assert!(fx.is_empty());
+        assert!(app.popup().is_none());
+        assert_eq!(flashed(&app, t0), dim("esc again to rewind"));
+
+        let fx = at(&mut app, KeyCode::Esc, t0 + Duration::from_millis(1999));
+        assert!(fx.is_empty());
+        assert_eq!(rewinder(&app).items, vec![(0, "a".to_string())]);
+        at(&mut app, KeyCode::Esc, t0);
+        assert!(app.popup().is_none());
+
+        let t1 = t0 + Duration::from_secs(10);
+        at(&mut app, KeyCode::Esc, t1);
+        let t2 = t1 + Duration::from_secs(2);
+        at(&mut app, KeyCode::Esc, t2);
+        assert!(app.popup().is_none());
+        assert_eq!(flashed(&app, t2), dim("esc again to rewind"));
+        at(&mut app, KeyCode::Esc, t2 + Duration::from_secs(1));
+        assert!(matches!(app.popup(), Some(Popup::Rewind(_))));
+    }
+
+    #[test]
+    fn esc_that_cancelled_does_not_count() {
+        let mut app = opened(vec![user("a"), asst("x")]);
+        let now = Instant::now();
+        app.update(ev(sid(1), EventKind::Chunk { text: "y".into() }), now);
+        assert_eq!(tab(&app).state, TabState::Running);
+        let fx = at(&mut app, KeyCode::Esc, now);
+        assert_eq!(
+            requests(&fx),
+            vec![(
+                4,
+                ClientRequest::Cancel(SessionParams { session_id: sid(1) })
+            )]
+        );
+        app.update(ev(sid(1), EventKind::TurnCancelled), now);
+        assert_eq!(tab(&app).state, TabState::Idle);
+        let t = now + Duration::from_millis(100);
+        assert!(at(&mut app, KeyCode::Esc, t).is_empty());
+        assert!(app.popup().is_none());
+        assert_eq!(flashed(&app, t), dim("esc again to rewind"));
+
+        let later = now + Duration::from_secs(10);
+        at(&mut app, KeyCode::Esc, later);
+        at(&mut app, KeyCode::F(1), later);
+        at(&mut app, KeyCode::Esc, later);
+        assert!(app.popup().is_none());
+        at(&mut app, KeyCode::Esc, later);
+        assert!(app.popup().is_none());
+        assert_eq!(flashed(&app, later), dim("esc again to rewind"));
+
+        let later = later + Duration::from_secs(10);
+        at(&mut app, KeyCode::Esc, later);
+        app.update(key(KeyCode::Up, KeyModifiers::ALT), later);
+        at(&mut app, KeyCode::Esc, later);
+        assert_eq!(app.focus(), crate::keys::Focus::Input);
+        at(&mut app, KeyCode::Esc, later);
+        assert!(app.popup().is_none());
+    }
+
+    #[test]
+    fn rewind_command_and_r() {
+        let call = ToolCall {
+            id: "c1".into(),
+            name: "read_file".into(),
+            args: json!({"path": "a.rs"}),
+        };
+        let history = vec![
+            user("a"),
+            Message::Assistant {
+                text: "x".into(),
+                tool_calls: vec![call],
+                usage: None,
+            },
+            Message::ToolResult(ToolResult {
+                call_id: "c1".into(),
+                content: "body".into(),
+                status: ToolStatus::Ok,
+            }),
+            asst("y"),
+            user("c"),
+            asst("z"),
+            user("d"),
+            asst("w"),
+        ];
+        let mut app = opened(history);
+        let now = Instant::now();
+        let fx = slash_rewind(&mut app, now);
+        assert!(fx.is_empty());
+        let picker = rewinder(&app);
+        assert_eq!(
+            picker.items,
+            vec![(0, "a".into()), (4, "c".into()), (6, "d".into())]
+        );
+        assert_eq!(picker.selected, 2);
+        assert_eq!(picker.mode, RewindMode::All);
+        assert_eq!(text(&app), "");
+        at(&mut app, KeyCode::Esc, now);
+
+        app.update(key(KeyCode::Up, KeyModifiers::ALT), now);
+        for _ in 0..3 {
+            at(&mut app, KeyCode::Char('k'), now);
+        }
+        assert_eq!(tab(&app).cursor, Some(4));
+        at(&mut app, KeyCode::Char('r'), now);
+        assert_eq!(rewinder(&app).selected, 1);
+        assert_eq!(rewinder(&app).chosen(), Some(4));
+        at(&mut app, KeyCode::Esc, now);
+        assert!(app.popup().is_none());
+        assert_eq!(app.focus(), crate::keys::Focus::Feed);
+
+        for cursor in [3, 2] {
+            at(&mut app, KeyCode::Char('k'), now);
+            assert_eq!(tab(&app).cursor, Some(cursor));
+            let fx = at(&mut app, KeyCode::Char('r'), now);
+            assert!(fx.is_empty());
+            assert!(app.popup().is_none());
+            assert!(app.flash(now).is_none());
+        }
+
+        at(&mut app, KeyCode::Esc, now);
+        typed(&mut app, "q");
+        at(&mut app, KeyCode::Enter, now);
+        app.update(key(KeyCode::Up, KeyModifiers::ALT), now);
+        assert!(matches!(
+            tab(&app).cursor_block(),
+            Some(Block::User { index: None, .. })
+        ));
+        at(&mut app, KeyCode::Char('r'), now);
+        assert!(app.popup().is_none());
+        assert!(app.flash(now).is_none());
+
+        app.update(ok(4, Value::Null), now);
+        app.update(ev(sid(1), EventKind::TurnFinished), now);
+        let long = vec![user("a"), asst("x"), user("q"), asst("y")];
+        app.update(ok(5, json!(long)), now);
+        app.update(key(KeyCode::Up, KeyModifiers::ALT), now);
+        at(&mut app, KeyCode::Char('k'), now);
+        assert_eq!(tab(&app).cursor, Some(2));
+        at(&mut app, KeyCode::Char('r'), now);
+        let fx = at(&mut app, KeyCode::Enter, now);
+        assert_eq!(requests(&fx), vec![(6, rewind_of(2, RewindMode::All))]);
+        assert_eq!(app.focus(), crate::keys::Focus::Input);
+        assert_eq!(tab(&app).cursor, None);
+    }
+
+    #[test]
+    fn reload_clamps_feed_cursor() {
+        let mut app = opened(vec![user("a"), asst("x"), user("b"), asst("y")]);
+        let now = Instant::now();
+        app.update(key(KeyCode::Up, KeyModifiers::ALT), now);
+        assert_eq!(tab(&app).cursor, Some(3));
+        app.update(ev(sid(1), EventKind::Rewound), now);
+        app.update(ok(4, json!([user("a")])), now);
+        assert_eq!(tab(&app).cursor, Some(0));
+        app.update(ev(sid(1), EventKind::Rewound), now);
+        app.update(ok(5, json!([])), now);
+        assert_eq!(tab(&app).cursor, None);
+    }
+
+    #[test]
+    fn esc_double_press_not_across_tabs() {
+        let mut app = opened(vec![user("a"), asst("x")]);
+        let now = Instant::now();
+        alt_r(&mut app);
+        let list = json!([info(1, "/w", Some("one"), 2), info(2, "/w", Some("two"), 1)]);
+        app.update(ok(4, list), now);
+        press(&mut app, KeyCode::Down);
+        press(&mut app, KeyCode::Enter);
+        app.update(ok(5, Value::Null), now);
+        app.update(ok(6, json!([user("b"), asst("y")])), now);
+        assert_eq!(tab(&app).state, TabState::Idle);
+        assert_eq!(app.current(), 2);
+
+        at(&mut app, KeyCode::Esc, now);
+        app.update(key(KeyCode::Char('2'), KeyModifiers::ALT), now);
+        let t = now + Duration::from_millis(500);
+        at(&mut app, KeyCode::Esc, t);
+        assert!(app.popup().is_none());
+        assert_eq!(flashed(&app, t), dim("esc again to rewind"));
+        at(&mut app, KeyCode::Esc, t);
+        assert_eq!(rewinder(&app).items, vec![(0, "a".to_string())]);
+    }
+
+    #[test]
+    fn rewind_while_disconnected() {
+        let mut app = opened(vec![user("a"), asst("x")]);
+        let now = Instant::now();
+        slash_rewind(&mut app, now);
+        assert!(matches!(app.popup(), Some(Popup::Rewind(_))));
+        app.update(AppEvent::Disconnected, now);
+        let fx = at(&mut app, KeyCode::Enter, now);
+        assert!(requests(&fx).is_empty());
+        assert!(app.popup().is_none());
+        assert_eq!(flashed(&app, now), dim("not connected"));
+    }
+
+    #[test]
+    fn rewound_event_before_rewind_response() {
+        let mut app = opened(vec![user("a"), asst("x"), user("b"), asst("y")]);
+        let now = Instant::now();
+        slash_rewind(&mut app, now);
+        let fx = at(&mut app, KeyCode::Enter, now);
+        assert_eq!(requests(&fx), vec![(4, rewind_of(2, RewindMode::All))]);
+        let fx = app.update(ev(sid(1), EventKind::Rewound), now);
+        assert_eq!(requests(&fx), vec![(5, history_of())]);
+        let fx = app.update(ok(4, json!({"text": "b", "files": []})), now);
+        assert_eq!(requests(&fx), vec![(6, history_of())]);
+
+        let short = json!([user("a"), asst("x")]);
+        let notice = Notice::Rewound(vec![]);
+        app.update(ok(5, short.clone()), now);
+        assert_eq!(
+            tab(&app).preview,
+            vec![PreviewItem {
+                seq: 0,
+                kind: PreviewKind::Notice(notice.clone())
+            }]
+        );
+        assert!(tab(&app).notices.is_empty());
+        app.update(ok(6, short), now);
+        assert!(tab(&app).preview.is_empty());
+        assert_eq!(tab(&app).notices, vec![Anchored { after: 2, notice }]);
+    }
+
+    #[test]
+    fn rewind_unavailable_states() {
+        let t = Instant::now();
+        let t5 = t + Duration::from_secs(5);
+
+        let mut app = opened(vec![user("a"), asst("x")]);
+        app.update(ev(sid(1), EventKind::Chunk { text: "y".into() }), t);
+        slash_rewind(&mut app, t);
+        assert!(app.popup().is_none());
+        assert_eq!(flashed(&app, t), dim(WORKING));
+        app.update(key(KeyCode::Up, KeyModifiers::ALT), t5);
+        at(&mut app, KeyCode::Char('g'), t5);
+        at(&mut app, KeyCode::Char('r'), t5);
+        assert!(app.popup().is_none());
+        assert_eq!(flashed(&app, t5), dim(WORKING));
+
+        let mut app = crate::testing::app();
+        typed(&mut app, "hi");
+        at(&mut app, KeyCode::Enter, t);
+        assert_eq!(tab(&app).state, TabState::Creating);
+        slash_rewind(&mut app, t);
+        assert!(app.popup().is_none());
+        assert_eq!(flashed(&app, t), dim(WORKING));
+
+        let mut app = crate::testing::app();
+        alt_r(&mut app);
+        app.update(ok(1, json!([info(1, "/w", Some("one"), 2)])), t);
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(tab(&app).state, TabState::Opening);
+        slash_rewind(&mut app, t);
+        assert!(app.popup().is_none());
+        assert_eq!(flashed(&app, t), dim(WORKING));
+
+        let mut app = crate::testing::app();
+        assert!(slash_rewind(&mut app, t).is_empty());
+        at(&mut app, KeyCode::Esc, t);
+        at(&mut app, KeyCode::Esc, t);
+        assert!(app.popup().is_none());
+        assert!(app.flash(t).is_none());
+
+        let mut app = opened(vec![user("a"), asst("x")]);
+        app.update(AppEvent::Disconnected, t);
+        slash_rewind(&mut app, t);
+        assert!(app.popup().is_none());
+        assert_eq!(flashed(&app, t), dim("not connected"));
+        app.update(key(KeyCode::Up, KeyModifiers::ALT), t5);
+        at(&mut app, KeyCode::Char('g'), t5);
+        at(&mut app, KeyCode::Char('r'), t5);
+        assert!(app.popup().is_none());
+        assert_eq!(flashed(&app, t5), dim("not connected"));
+
+        for history in [vec![], vec![compaction("s"), user("q"), asst("x")]] {
+            let mut app = opened(history);
+            slash_rewind(&mut app, t);
+            assert!(app.popup().is_none());
+            assert_eq!(flashed(&app, t), dim("nothing to rewind"));
+            at(&mut app, KeyCode::Esc, t5);
+            at(&mut app, KeyCode::Esc, t5);
+            assert!(app.popup().is_none());
+            assert_eq!(flashed(&app, t5), dim("nothing to rewind"));
+        }
+    }
+
+    #[test]
+    fn rewind_items() {
+        let history = vec![
+            user("a"),
+            asst("x"),
+            user("b\nmore"),
+            compaction("s"),
+            user("b\nmore"),
+        ];
+        let picker = RewindPicker::new(&history, None).unwrap();
+        assert_eq!(picker.items, vec![(0, "a".into()), (2, "b".into())]);
+        assert_eq!((picker.selected, picker.top), (1, 0));
+        assert_eq!(picker.mode, RewindMode::All);
+        assert_eq!(picker.chosen(), Some(2));
+        assert_eq!(RewindPicker::new(&history, Some(0)).unwrap().selected, 0);
+        assert_eq!(RewindPicker::new(&history, Some(4)).unwrap().selected, 1);
+        assert!(RewindPicker::new(&[asst("x")], None).is_none());
+
+        let many: Vec<Message> = (0..12).map(|i| user(&format!("m{i}"))).collect();
+        let mut p = RewindPicker::new(&many, None).unwrap();
+        assert_eq!((p.selected, p.top), (11, 2));
+        for _ in 0..9 {
+            p.step(false);
+        }
+        assert_eq!((p.selected, p.top), (2, 2));
+        p.step(false);
+        assert_eq!((p.selected, p.top), (1, 1));
+        p.step(false);
+        p.step(false);
+        assert_eq!((p.selected, p.top), (0, 0));
+        for _ in 0..10 {
+            p.step(true);
+        }
+        assert_eq!((p.selected, p.top), (10, 1));
+        p.step(true);
+        p.step(true);
+        assert_eq!((p.selected, p.top), (11, 2));
+        assert_eq!(p.chosen(), Some(11));
+
+        let p = RewindPicker::new(&many, Some(0)).unwrap();
+        assert_eq!((p.selected, p.top), (0, 0));
+        let p = RewindPicker::new(&many, Some(3)).unwrap();
+        assert_eq!((p.selected, p.top), (3, 2));
+        assert_eq!(REWIND_ROWS, 10);
+    }
+
+    #[test]
+    fn rewind_mode_switch() {
+        assert_eq!(mode_label(RewindMode::All), "conversation and files");
+        assert_eq!(mode_label(RewindMode::Conversation), "conversation");
+        assert_eq!(mode_label(RewindMode::Files), "files");
+
+        let mut app = opened(vec![user("a"), asst("x")]);
+        let now = Instant::now();
+        slash_rewind(&mut app, now);
+        let mode = |app: &App| rewinder(app).mode;
+        assert_eq!(mode(&app), RewindMode::All);
+        at(&mut app, KeyCode::Right, now);
+        assert_eq!(mode(&app), RewindMode::Conversation);
+        at(&mut app, KeyCode::Tab, now);
+        assert_eq!(mode(&app), RewindMode::Files);
+        at(&mut app, KeyCode::Right, now);
+        assert_eq!(mode(&app), RewindMode::All);
+        at(&mut app, KeyCode::Left, now);
+        assert_eq!(mode(&app), RewindMode::Files);
+        at(&mut app, KeyCode::Left, now);
+        assert_eq!(mode(&app), RewindMode::Conversation);
+        at(&mut app, KeyCode::Esc, now);
+        slash_rewind(&mut app, now);
+        assert_eq!(mode(&app), RewindMode::All);
+    }
+
+    #[test]
+    fn rewind_sends_and_applies() {
+        let history = vec![
+            user("a"),
+            asst("x"),
+            user("b\nmore"),
+            asst("y"),
+            user("c"),
+            asst("z"),
+        ];
+        let mut app = opened(history.clone());
+        let now = Instant::now();
+        at(&mut app, KeyCode::Up, now);
+        assert_eq!(text(&app), "c");
+        assert_eq!(tab(&app).input_history, Some(2));
+        at(&mut app, KeyCode::Esc, now);
+        at(&mut app, KeyCode::Esc, now);
+        assert_eq!(rewinder(&app).selected, 2);
+        at(&mut app, KeyCode::Up, now);
+        at(&mut app, KeyCode::Up, now);
+        at(&mut app, KeyCode::Down, now);
+        assert_eq!(rewinder(&app).selected, 1);
+        let fx = at(&mut app, KeyCode::Enter, now);
+        assert_eq!(requests(&fx), vec![(4, rewind_of(2, RewindMode::All))]);
+        assert!(app.popup().is_none());
+
+        let fx = app.update(ok(4, json!({"text": "b\nmore", "files": ["/w/a.rs"]})), now);
+        assert_eq!(requests(&fx), vec![(5, history_of())]);
+        assert_eq!(text(&app), "b\nmore");
+        assert_eq!(tab(&app).input.cursor(), (1, 4));
+        assert_eq!(tab(&app).input_history, None);
+        let notice = Notice::Rewound(vec!["/w/a.rs".into()]);
+        assert_eq!(
+            tab(&app).preview,
+            vec![PreviewItem {
+                seq: 0,
+                kind: PreviewKind::Notice(notice.clone())
+            }]
+        );
+        app.update(ok(5, json!([user("a"), asst("x")])), now);
+        assert!(tab(&app).preview.is_empty());
+        assert_eq!(tab(&app).notices, vec![Anchored { after: 2, notice }]);
+
+        let mut app = opened(history);
+        typed(&mut app, "keep");
+        at(&mut app, KeyCode::Esc, now);
+        at(&mut app, KeyCode::Esc, now);
+        at(&mut app, KeyCode::Left, now);
+        let fx = at(&mut app, KeyCode::Enter, now);
+        assert_eq!(requests(&fx), vec![(4, rewind_of(4, RewindMode::Files))]);
+        let fx = app.update(ok(4, json!({"text": "c", "files": []})), now);
+        assert_eq!(requests(&fx), vec![(5, history_of())]);
+        assert_eq!(text(&app), "keep");
+        assert_eq!(
+            tab(&app).preview.last().map(|p| &p.kind),
+            Some(&PreviewKind::Notice(Notice::Rewound(vec![])))
+        );
+    }
+
+    #[test]
+    fn rewound_event_reloads_and_prunes() {
+        let short = vec![compaction("s1"), user("q")];
+        let mut app = opened(short.clone());
+        let now = Instant::now();
+        let fx = app.update(ev(sid(1), EventKind::TurnCancelled), now);
+        assert_eq!(requests(&fx), vec![(4, history_of())]);
+        app.update(ok(4, json!(short)), now);
+        let fx = app.update(ev(sid(1), EventKind::TurnFailed { error: "e".into() }), now);
+        assert_eq!(requests(&fx), vec![(5, history_of())]);
+        let long = vec![
+            compaction("s1"),
+            user("q"),
+            asst("x"),
+            user("b"),
+            compaction("s2"),
+            user("b"),
+            asst("y"),
+        ];
+        app.update(ok(5, json!(long)), now);
+        assert_eq!(tab(&app).notices.len(), 2);
+
+        app.update(key(KeyCode::Up, KeyModifiers::ALT), now);
+        at(&mut app, KeyCode::Char('k'), now);
+        at(&mut app, KeyCode::Char('k'), now);
+        assert!(matches!(
+            tab(&app).cursor_block(),
+            Some(Block::Compaction { index: 4, .. })
+        ));
+        at(&mut app, KeyCode::Char(' '), now);
+        at(&mut app, KeyCode::Char('g'), now);
+        at(&mut app, KeyCode::Char(' '), now);
+        at(&mut app, KeyCode::Esc, now);
+        assert_eq!(tab(&app).folds.len(), 2);
+        assert!(tab(&app).folds.contains_key(&BlockKey::Message(4)));
+
+        let fx = app.update(ev(sid(1), EventKind::Rewound), now);
+        assert_eq!(requests(&fx), vec![(6, history_of())]);
+        assert_eq!(tab(&app).state, TabState::Idle);
+        app.update(ok(6, json!(short)), now);
+        assert_eq!(tab(&app).history, short);
+        assert_eq!(
+            tab(&app).notices,
+            vec![Anchored {
+                after: 2,
+                notice: Notice::TurnCancelled
+            }]
+        );
+        assert_eq!(tab(&app).folds.len(), 1);
+        assert!(tab(&app).folds.contains_key(&BlockKey::Message(0)));
+    }
+
+    #[test]
+    fn rewind_busy_flashed_no_retry() {
+        let mut app = opened(vec![user("a"), asst("x")]);
+        let now = Instant::now();
+        at(&mut app, KeyCode::Esc, now);
+        at(&mut app, KeyCode::Esc, now);
+        let fx = at(&mut app, KeyCode::Enter, now);
+        assert_eq!(requests(&fx), vec![(4, rewind_of(0, RewindMode::All))]);
+        let fx = app.update(err(4, ErrorCode::Busy, "session is busy"), now);
+        assert!(fx.is_empty());
+        assert_eq!(flashed(&app, now), Some(("session is busy".into(), true)));
+        assert_eq!(text(&app), "");
+        assert!(tab(&app).preview.is_empty());
+        for secs in [1, 5] {
+            let fx = app.update(AppEvent::Tick, now + Duration::from_secs(secs));
+            assert!(fx.is_empty());
+        }
     }
 }

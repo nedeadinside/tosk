@@ -3,7 +3,8 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use ratatui_textarea::{CursorMove, TextArea};
-use tosk_protocol::types::{EventKind, Message, SessionId};
+use tosk_protocol::rpc::RewindResult;
+use tosk_protocol::types::{EventKind, Message, RewindMode, SessionId};
 
 use crate::feed::{self, Anchored, Block, BlockKey, Notice, PreviewItem, PreviewKind};
 
@@ -272,6 +273,9 @@ impl Tab {
             |p| matches!(&p.kind, PreviewKind::Tool { call, .. } if stored.contains(call.id.as_str())),
         );
         let after = history.len();
+        self.notices.retain(|a| a.after <= after);
+        self.folds
+            .retain(|k, _| !matches!(k, BlockKey::Message(i) if *i >= after));
         for (i, item) in std::mem::take(&mut self.preview).into_iter().enumerate() {
             if item.seq >= upto && covered.is_none_or(|c| i > c) {
                 self.preview.push(item);
@@ -280,6 +284,21 @@ impl Tab {
             }
         }
         self.history = history;
+        if let Some(cursor) = self.cursor {
+            self.move_cursor(cursor);
+        }
+    }
+
+    /// Applies a `session/rewind` result.
+    ///
+    /// - `result`: the result.
+    /// - `mode`: the rewind mode.
+    pub fn rewound(&mut self, result: RewindResult, mode: RewindMode) {
+        if mode != RewindMode::Files {
+            self.set_text(&result.text);
+            self.input_history = None;
+        }
+        self.push(PreviewKind::Notice(Notice::Rewound(result.files)));
     }
 
     /// Gives the user messages for input history.

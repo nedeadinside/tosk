@@ -5,15 +5,15 @@ use std::time::{Duration, Instant};
 use crossterm::event::{Event, KeyCode, KeyEvent};
 use serde_json::Value;
 use tosk_protocol::rpc::{
-    ClientRequest, CreateParams, CreateResult, ErrorCode, Outcome, Response, RpcError, SendParams,
-    ServerMessage, ServerNotification, SessionParams,
+    ClientRequest, CreateParams, CreateResult, ErrorCode, Outcome, Response, RewindParams,
+    RewindResult, RpcError, SendParams, ServerMessage, ServerNotification, SessionParams,
 };
 use tosk_protocol::types::{self, Message, RewindMode, SessionInfo};
 
 use crate::event::{AppEvent, Effect};
-use crate::feed::{self, PreviewKind};
+use crate::feed::{self, Block, PreviewKind};
 use crate::keys::{self, Action, Focus, PopupKind};
-use crate::popup::{self, FilesPopup, Picker};
+use crate::popup::{self, FilesPopup, Picker, RewindPicker};
 use crate::tab::{Tab, TabId, TabState};
 
 const FLASH: Duration = Duration::from_secs(4);
@@ -62,6 +62,7 @@ pub enum Popup {
     Files(FilesPopup),
     Commands { selected: usize },
     Sessions(Picker),
+    Rewind(RewindPicker),
     Confirm(Confirm),
     Help,
 }
@@ -248,6 +249,7 @@ impl App {
             Popup::Files(_) => PopupKind::Files,
             Popup::Commands { .. } => PopupKind::Commands,
             Popup::Sessions(_) => PopupKind::Sessions,
+            Popup::Rewind(_) => PopupKind::Rewind,
             Popup::Confirm(_) => PopupKind::Confirm,
             Popup::Help => PopupKind::Help,
         })
@@ -307,11 +309,12 @@ impl App {
             Action::PopupPick => return self.pick(now),
             Action::PopupUp => self.popup_step(false),
             Action::PopupDown => self.popup_step(true),
-            Action::PopupTab => {
-                if let Some(Popup::Sessions(picker)) = &mut self.popup {
-                    picker.toggle();
-                }
-            }
+            Action::Rewind => return self.rewind(now),
+            Action::PopupTab | Action::PopupRight | Action::PopupLeft => match &mut self.popup {
+                Some(Popup::Sessions(picker)) if action == Action::PopupTab => picker.toggle(),
+                Some(Popup::Rewind(picker)) => picker.switch(action != Action::PopupLeft),
+                _ => {}
+            },
             Action::Copy => {
                 if let Some(block) = self.tab().cursor_block() {
                     return vec![Effect::Copy(feed::copy_text(&block))];
@@ -337,7 +340,10 @@ impl App {
                 let tab = self.tab();
                 tab.move_cursor(usize::MAX);
             }
-            Action::FocusInput => self.focus_input(),
+            Action::FocusInput => {
+                self.last_esc = None;
+                self.focus_input();
+            }
             Action::HistoryPrev => {
                 if !self.tab().history_prev() {
                     self.tab().cursor_line(true);
@@ -375,12 +381,7 @@ impl App {
                 self.focus_input();
                 return self.text_key(key);
             }
-            Action::GoTab(_)
-            | Action::Rewind
-            | Action::PopupLeft
-            | Action::PopupRight
-            | Action::Click { .. }
-            | Action::None => {}
+            Action::GoTab(_) | Action::Click { .. } | Action::None => {}
         }
         Vec::new()
     }
@@ -396,6 +397,7 @@ impl App {
     /// - `index`: tab index.
     fn switch(&mut self, index: usize) {
         self.current = index;
+        self.last_esc = None;
         self.focus_input();
         self.tab().unseen = false;
     }
@@ -472,6 +474,7 @@ impl App {
     /// - `now`: current time.
     /// - returns: effects to run.
     fn escape(&mut self, now: Instant) -> Vec<Effect> {
+        let last_esc = self.last_esc.take();
         if self.popup.take().is_some() {
             return Vec::new();
         }
@@ -488,7 +491,120 @@ impl App {
                     Pending::Cancel,
                 )]
             }
+            (TabState::Idle, Some(_)) => {
+                match last_esc {
+                    Some(at) if now.saturating_duration_since(at) < DOUBLE_PRESS => {
+                        self.open_rewind(None, now);
+                    }
+                    _ => {
+                        self.last_esc = Some(now);
+                        self.show("esc again to rewind", false, now);
+                    }
+                }
+                Vec::new()
+            }
             _ => Vec::new(),
+        }
+    }
+
+    /// Handles `/rewind` and `r`.
+    ///
+    /// - `now`: current time.
+    /// - returns: effects to run.
+    fn rewind(&mut self, now: Instant) -> Vec<Effect> {
+        let chosen = match (self.focus, self.tab().cursor_block()) {
+            (Focus::Input, _) => None,
+            (Focus::Feed, Some(Block::User { index: Some(i), .. })) => Some(i),
+            (Focus::Feed, _) => return Vec::new(),
+        };
+        self.open_rewind(chosen, now);
+        Vec::new()
+    }
+
+    /// Opens the rewind popup on the current tab.
+    ///
+    /// - `chosen`: history index of the message to choose.
+    /// - `now`: current time.
+    fn open_rewind(&mut self, chosen: Option<usize>, now: Instant) {
+        let tab = &self.tabs[self.current];
+        let text = match tab.state {
+            TabState::Draft => return,
+            TabState::Disconnected => "not connected",
+            _ if !self.connected => "not connected",
+            TabState::Creating | TabState::Opening | TabState::Running => {
+                "agent is working, esc to cancel"
+            }
+            TabState::Idle => match RewindPicker::new(&tab.history, chosen) {
+                Some(picker) => {
+                    self.popup = Some(Popup::Rewind(picker));
+                    return;
+                }
+                None => "nothing to rewind",
+            },
+        };
+        self.show(text, false, now);
+    }
+
+    /// Sends `session/rewind` for the message chosen in the popup.
+    ///
+    /// - `picker`: the rewind popup.
+    /// - `now`: current time.
+    /// - returns: effects to run.
+    fn rewind_picked(&mut self, picker: RewindPicker, now: Instant) -> Vec<Effect> {
+        let tab = &self.tabs[self.current];
+        let (Some(session_id), Some(index)) = (tab.session, picker.chosen()) else {
+            return Vec::new();
+        };
+        if !self.connected {
+            self.show("not connected", false, now);
+            return Vec::new();
+        }
+        let (tab, mode) = (tab.id, picker.mode);
+        self.focus_input();
+        vec![self.request(
+            ClientRequest::Rewind(RewindParams {
+                session_id,
+                index,
+                mode,
+            }),
+            Pending::Rewind { tab, mode },
+        )]
+    }
+
+    /// Handles the `session/rewind` response.
+    ///
+    /// - `id`: tab id.
+    /// - `mode`: the rewind mode.
+    /// - `result`: response result.
+    /// - `now`: current time.
+    /// - returns: effects to run.
+    fn rewound(
+        &mut self,
+        id: TabId,
+        mode: RewindMode,
+        result: Result<Value, RpcError>,
+        now: Instant,
+    ) -> Vec<Effect> {
+        let Some(i) = self.index(id) else {
+            return Vec::new();
+        };
+        match result.and_then(|v| serde_json::from_value::<RewindResult>(v).map_err(bad_result)) {
+            Ok(rewound) => {
+                let tab = &mut self.tabs[i];
+                tab.rewound(rewound, mode);
+                let Some(session_id) = tab.session else {
+                    return Vec::new();
+                };
+                let upto = tab.next_seq;
+                vec![self.request(
+                    ClientRequest::History(SessionParams { session_id }),
+                    Pending::History { tab: id, upto },
+                )]
+            }
+            Err(error) => {
+                self.show(error.message, true, now);
+                Vec::new()
+            }
         }
     }
 
@@ -689,7 +805,8 @@ impl App {
                 self.listed(result, now);
                 Vec::new()
             }
-            Pending::Rewind { .. } | Pending::Close => Vec::new(),
+            Pending::Rewind { tab, mode } => self.rewound(tab, mode, result, now),
+            Pending::Close => Vec::new(),
         }
     }
 
@@ -1062,6 +1179,7 @@ impl App {
                 *selected = popup::step(*selected, popup::commands(&text).len(), down);
             }
             Some(Popup::Sessions(picker)) => picker.step(down, &self.launch_dir),
+            Some(Popup::Rewind(picker)) => picker.step(down),
             _ => {}
         }
     }
@@ -1096,6 +1214,7 @@ impl App {
                 }
             }
             Some(Popup::Sessions(picker)) => self.open_picked(picker),
+            Some(Popup::Rewind(picker)) => self.rewind_picked(picker, now),
             other => {
                 self.popup = other;
                 Vec::new()
@@ -1705,7 +1824,11 @@ mod tests {
         idle(&mut app, sid(1));
         let fx = app.update(plain(KeyCode::Esc), now);
         assert!(fx.is_empty());
-        assert!(app.flash(now).is_none());
+        assert!(app.popup().is_none());
+        assert_eq!(
+            flash_text(&app, now),
+            Some(("esc again to rewind".into(), false))
+        );
     }
 
     #[test]
