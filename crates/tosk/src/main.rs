@@ -3,6 +3,7 @@
 mod client;
 mod daemon;
 mod event;
+mod files;
 mod markdown;
 
 #[tokio::main]
