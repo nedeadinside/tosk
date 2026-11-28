@@ -126,7 +126,7 @@ impl Agent {
                 return Ok(TurnOutcome::Cancelled);
             }
             if self.session.over_limit(self.deps.llm.context_window())
-                && !self.compact(cancel).await
+                && !self.compact(cancel).await?
             {
                 return Ok(TurnOutcome::Cancelled);
             }
@@ -167,8 +167,8 @@ impl Agent {
     /// Compacts the session history and reports progress as events.
     ///
     /// - `cancel`: token that aborts the compaction.
-    /// - returns: `false` if the turn was cancelled.
-    async fn compact(&mut self, cancel: &CancellationToken) -> bool {
+    /// - returns: `false` if the turn was cancelled, or `AgentError`.
+    async fn compact(&mut self, cancel: &CancellationToken) -> Result<bool, AgentError> {
         self.emit(EventKind::CompactionStarted).await;
         let result = self
             .session
@@ -177,11 +177,15 @@ impl Agent {
         match result {
             Ok(()) => {
                 self.emit(EventKind::CompactionFinished).await;
-                true
+                Ok(true)
             }
             Err(e) => {
                 self.emit(EventKind::CompactionFailed(e.to_string())).await;
-                !cancel.is_cancelled()
+                if cancel.is_cancelled() {
+                    Ok(false)
+                } else {
+                    Err(e.into())
+                }
             }
         }
     }
@@ -815,7 +819,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn compaction_failure_continues_turn() {
+    async fn compaction_failure_fails_turn() {
         let h = harness().await;
         let mock = MockLlm::start(vec![
             MockReply::Status(500, "boom".into()),
@@ -832,11 +836,11 @@ mod tests {
         assert_eq!(kinds.len(), 3, "{events:?}");
         assert_eq!(kinds[0], &EventKind::CompactionStarted);
         assert!(matches!(kinds[1], EventKind::CompactionFailed(m) if m.contains("boom")));
-        assert_eq!(kinds[2], &EventKind::TurnFinished);
-        assert_eq!(chunks(&events), "answer");
+        assert!(matches!(kinds[2], EventKind::TurnFailed(m) if m.contains("boom")));
+        assert_eq!(chunks(&events), "");
+        assert_eq!(mock.requests().len(), 1);
         let history = h.history(agent.id).await;
-        assert_eq!(history.len(), 4);
-        assert_eq!(history[2], user("hi"));
+        assert_eq!(history.last(), Some(&user("hi")));
     }
 
     #[tokio::test]
