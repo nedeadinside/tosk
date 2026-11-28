@@ -1,0 +1,89 @@
+@startuml agent-turn
+!theme plain
+skinparam shadowing false
+hide footbox
+
+title tosk-core: agent turn
+
+boundary API
+participant runtime
+participant agent
+participant session
+participant prompts
+participant llm
+participant tools
+
+API -> runtime ++ : send(session_id, text)
+break not active / turn in progress
+  runtime --> API : error(not active / busy)
+end
+runtime ->> agent : run(text, cancel token)
+break agent gone
+  runtime -> runtime : remove state
+  runtime --> API : error(not active)
+end
+runtime -> runtime : state = Running(cancel token)
+runtime --> API -- : accepted
+
+activate agent
+agent -> session ++ : append(user message)
+return
+agent -> prompts ++ : get system prompt
+return prompt
+agent -> tools ++ : get tool specs
+return specs
+
+loop until no tool calls or max_steps reached
+  agent -> session ++ : over limit?
+  return yes / no
+  opt over limit
+    ref over API, runtime, agent, session, prompts, llm : compaction
+  end
+  agent -> session ++ : history
+  return messages
+
+  agent -> llm ++ : chat request(prompt, messages, specs, cancel token)
+  return stream
+  loop until stream ends
+    agent -> llm ++ : next
+    return chunk
+    agent ->> runtime : event(chunk)
+    runtime ->> API : event(chunk)
+  end
+  agent -> session ++ : append(assistant message)
+  return
+
+  loop for each tool call
+    agent ->> runtime : event(tool started)
+    runtime ->> API : event(tool started)
+    agent -> tools ++ : call(name, args, workspace, cancel token)
+    return result | error
+    agent -> session ++ : append(tool result)
+    return
+    agent ->> runtime : event(tool finished)
+    runtime ->> API : event(tool finished)
+  end
+
+  break cancel requested
+    API -> runtime ++ : cancel(session_id)
+    runtime -> runtime : trigger cancel token
+    runtime --> API -- : ok
+  end
+end
+
+alt completed or max_steps reached
+  agent ->> runtime : event(turn finished)
+  runtime ->> API : event(turn finished)
+else cancelled
+  agent -> session ++ : append(partial assistant message,\ncancelled tool results)
+  return
+  agent ->> runtime : event(turn cancelled)
+  runtime ->> API : event(turn cancelled)
+else llm / database error
+  agent -> session ++ : append(partial assistant message,\nfailed tool results)
+  return
+  agent ->> runtime : event(turn failed)
+  runtime ->> API : event(turn failed)
+end
+deactivate agent
+@enduml

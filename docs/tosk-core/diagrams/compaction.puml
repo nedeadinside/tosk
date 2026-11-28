@@ -1,0 +1,36 @@
+@startuml compaction
+!theme plain
+skinparam shadowing false
+hide footbox
+
+title tosk-core: compaction
+
+boundary API
+participant runtime
+participant agent
+participant session
+participant prompts
+participant llm
+
+activate agent
+agent ->> runtime : event(compaction started)
+runtime ->> API : event(compaction started)
+
+agent -> session ++ : compact(llm, prompts, cancel token)
+session -> session : split(old, tail by tokens)
+session -> prompts ++ : get compaction prompt
+return prompt
+session -> llm ++ : chat request(prompt, old messages)
+return summary
+break summary failed
+  session --> agent : error
+  agent ->> runtime : event(compaction failed)
+  runtime ->> API : event(compaction failed)
+end
+session -> session : append(compaction message)
+return ok
+
+agent ->> runtime : event(compaction finished)
+runtime ->> API : event(compaction finished)
+deactivate agent
+@enduml

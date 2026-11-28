@@ -1,0 +1,53 @@
+@startuml session
+!include style.iuml
+
+title tosk-core::session
+
+class SessionStore <<struct>> {
+  -reader: SqlitePool
+  -writer: SqlitePool
+  -settings: SessionSettings
+  +{static} async open(settings: &SessionSettings) -> Result<Self, SessionError>
+  +async create(self: &Arc<Self>, id: SessionId, workspace: PathBuf) -> Result<Session, SessionError>
+  +async load(self: &Arc<Self>, id: SessionId) -> Result<Session, SessionError>
+  +async close(&self)
+}
+
+class Session <<struct>> {
+  -id: SessionId
+  -workspace: PathBuf
+  -tokens: u32
+  -store: Arc<SessionStore>
+  +id(&self) -> SessionId
+  +workspace(&self) -> &Path
+  +async append(&mut self, msg: Message) -> Result<(), SessionError>
+  +async history(&self) -> Result<Vec<Message>, SessionError>
+  +over_limit(&self, context_window: u32) -> bool
+  +async compact(&mut self, llm: &LlmClient, prompts: &Prompts, cancel: CancellationToken) -> Result<(), SessionError>
+  -{static} estimate_tokens(msg: &Message) -> u32
+}
+
+enum SessionError <<thiserror>> {
+  NotFound
+  InvalidWorkspace
+  {field} Db(sqlx::Error)
+  {field} Llm(LlmError)
+  {field} Prompt(PromptError)
+}
+
+class SessionSettings <<config>>
+class LlmClient <<llm>>
+class Prompts <<prompts>>
+class SessionId <<types>>
+class Message <<types>>
+
+SessionStore *-- SessionSettings
+Session ..> LlmClient
+Session ..> Prompts
+Session o-- SessionStore
+Session *-- SessionId
+Session ..> Message
+SessionStore ..> Session : creates
+SessionStore ..> SessionError
+
+@enduml

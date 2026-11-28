@@ -1,0 +1,56 @@
+@startuml config
+!include style.iuml
+
+title tosk-core::config
+
+class Settings <<struct, Deserialize>> {
+  +llm: LlmSettings
+  +prompts: PromptsSettings
+  +session: SessionSettings
+  +agent: AgentSettings
+  +tools: ToolsSettings
+  +{static} load() -> Result<Settings, ConfigError>
+}
+
+class LlmSettings <<struct>> {
+  +endpoint: String
+  +api_key: SecretString
+  +model: String
+  +temperature: Option<f64>
+  +max_tokens: Option<u32>
+  +context_window: u32
+}
+
+class PromptsSettings <<struct>> {
+  +dir: PathBuf
+}
+
+class SessionSettings <<struct>> {
+  +db_path: PathBuf
+  +busy_timeout: Duration
+  +compaction_threshold: f32
+  +tail_tokens: u32
+}
+
+class AgentSettings <<struct>> {
+  +max_steps: u32
+}
+
+class ToolsSettings <<struct>> {
+  +command_timeout: Duration
+}
+
+enum ConfigError <<thiserror>> {
+  {field} Io(std::io::Error)
+  {field} Parse(String)
+  {field} Missing(&'static str)
+}
+
+Settings *-- LlmSettings
+Settings *-- PromptsSettings
+Settings *-- SessionSettings
+Settings *-- AgentSettings
+Settings *-- ToolsSettings
+Settings ..> ConfigError
+
+@enduml

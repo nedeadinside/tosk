@@ -1,0 +1,65 @@
+@startuml core
+!theme plain
+skinparam shadowing false
+skinparam componentStyle uml2
+skinparam nodesep 60
+skinparam ranksep 50
+
+title tosk-core: components
+
+component "tosk-core" as core {
+  portin " " as pApi
+  portout " " as pEnv
+  portout " " as pLlm
+  portout " " as pFs
+  portout " " as pVars
+  portout " " as pDb
+
+  component runtime
+  component agent
+  component session
+  component prompts
+  component llm
+  component tools
+  component config
+}
+
+interface " " as ICore
+interface " " as IEvents
+interface "LLM API" as ILlm
+interface "Host, Internet, etc" as IEnv
+interface "File system" as IFs
+interface "Environment" as IVars
+interface "Database" as IDb
+
+ICore -down- pApi : API
+pApi -up-( IEvents : Events
+pApi -- runtime : delegate
+
+runtime ..> config : settings
+runtime --> agent : spawn, run,\ndrop handle
+agent --> runtime : events
+runtime --> session : init, open,\nclose
+runtime --> prompts : init
+runtime --> llm : init
+runtime --> tools : init
+
+agent --> session : history,\ncompaction
+agent --> prompts : system prompt
+agent --> llm : chat request
+agent --> tools : tool calls
+session --> llm : summarize
+session --> prompts : compaction prompt
+
+tools --> pEnv : delegate
+llm --> pLlm : delegate
+prompts --> pFs : delegate
+config --> pFs : delegate
+config --> pVars : delegate
+session --> pDb : delegate
+pEnv -down-( IEnv
+pLlm -down-( ILlm
+pFs -down-( IFs
+pVars -down-( IVars
+pDb -down-( IDb
+@enduml

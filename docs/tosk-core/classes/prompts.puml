@@ -1,0 +1,23 @@
+@startuml prompts
+!include style.iuml
+
+title tosk-core::prompts
+
+class Prompts <<struct>> {
+  -dir: PathBuf
+  +{static} new(settings: &PromptsSettings) -> Result<Self, PromptError>
+  +async system_prompt(&self, workspace: &Path) -> Result<String, PromptError>
+  +async compaction_prompt(&self) -> Result<String, PromptError>
+}
+
+enum PromptError <<thiserror>> {
+  {field} Missing(PathBuf)
+  {field} Io(std::io::Error)
+}
+
+class PromptsSettings <<config>>
+
+Prompts ..> PromptsSettings
+Prompts ..> PromptError
+
+@enduml

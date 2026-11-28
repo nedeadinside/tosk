@@ -1,0 +1,4 @@
+!theme plain
+skinparam shadowing false
+skinparam classAttributeIconSize 0
+hide empty members

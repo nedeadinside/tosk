@@ -1,0 +1,73 @@
+@startuml startup
+!theme plain
+skinparam shadowing false
+hide footbox
+
+title tosk-core: startup / shutdown
+
+boundary API
+participant runtime
+participant config
+participant "agent[i]" as agent
+participant session
+participant prompts
+participant llm
+participant tools
+
+== startup ==
+API -> runtime ** : start
+activate runtime
+
+runtime -> config ++ : load
+config -> config : read Environment
+config -> config : read File system
+break invalid config
+  config --> runtime : error
+  runtime --> API : error
+end
+return settings
+
+runtime -> llm ++ : init(settings)
+break invalid llm settings
+  llm --> runtime : error
+  runtime --> API : error
+end
+return
+
+runtime -> prompts ++ : init(settings)
+prompts -> prompts : check prompt files
+break prompt files missing
+  prompts --> runtime : error
+  runtime --> API : error
+end
+return
+
+runtime -> session ++ : init(settings)
+session -> session : open Database\n(WAL, busy_timeout), migrate
+break database error
+  session --> runtime : error
+  runtime --> API : error
+end
+return
+
+runtime -> tools ++ : init(settings)
+tools -> tools : register built-in tools
+return
+
+return ready
+
+== shutdown ==
+API -> runtime ++ : shutdown
+runtime -> runtime : shutdown = Some(reply)
+loop for each active session
+  runtime ->> agent : cancel turn, drop handle
+end
+loop until no sessions left
+  agent -->> runtime : task exited (join_next)
+  runtime -> runtime : remove state
+end
+runtime -> session ++ : close Database
+return
+runtime --> API -- : ok
+destroy runtime
+@enduml

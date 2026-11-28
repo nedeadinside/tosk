@@ -1,0 +1,54 @@
+@startuml tools
+!include style.iuml
+
+title tosk-core::tools
+
+class ToolRegistry <<struct>> {
+  -tools: HashMap<String, Arc<dyn Tool>>
+  -timeout: Duration
+  +{static} new(settings: &ToolsSettings) -> Self
+  +register(&mut self, tool: Arc<dyn Tool>)
+  +specs(&self) -> Vec<ToolSpec>
+  +async call(&self, call: &ToolCall, ctx: &ToolContext) -> ToolResult
+}
+
+interface "Tool: Send + Sync" as Tool <<trait, async_trait>> {
+  +spec(&self) -> ToolSpec
+  +async call(&self, args: Value, ctx: &ToolContext) -> Result<String, ToolError>
+}
+
+class ToolContext <<struct>> {
+  +workspace: PathBuf
+  +cancel: CancellationToken
+}
+
+enum ToolError <<thiserror>> {
+  {field} InvalidArgs(String)
+  {field} Io(std::io::Error)
+  Timeout
+  Cancelled
+}
+
+class ReadFile <<struct>>
+class WriteFile <<struct>>
+class EditFile <<struct>>
+class Shell <<struct>>
+
+class ToolsSettings <<config>>
+class ToolSpec <<types>>
+class ToolCall <<types>>
+class ToolResult <<types>>
+
+ToolRegistry o-- "0..*" Tool
+Tool <|.. ReadFile
+Tool <|.. WriteFile
+Tool <|.. EditFile
+Tool <|.. Shell
+ToolRegistry ..> ToolsSettings
+ToolRegistry ..> ToolContext
+ToolRegistry ..> ToolResult
+Tool ..> ToolSpec
+Tool ..> ToolError
+ToolRegistry ..> ToolCall
+
+@enduml

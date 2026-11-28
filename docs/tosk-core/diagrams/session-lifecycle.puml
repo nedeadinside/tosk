@@ -1,0 +1,43 @@
+@startuml session-lifecycle
+!theme plain
+skinparam shadowing false
+hide footbox
+
+title tosk-core: session lifecycle
+
+boundary API
+participant runtime
+participant agent
+participant session
+
+API -> runtime ++ : create(workspace) / open(session_id)
+break session is active
+  runtime --> API : session_id
+end
+break session is loading / closing, or shutting down
+  runtime --> API : error(busy / shutting down)
+end
+runtime -> runtime : new session_id (create only),\nstate = Loading
+runtime ->> session : create(session_id, workspace) / load(session_id)
+session -->> runtime : Loaded(session handle | error)
+break session not found / invalid workspace
+  runtime -> runtime : remove state
+  runtime --> API : error
+end
+
+runtime -> agent ** : new(session handle, deps)
+runtime -> runtime : spawn agent.run() into JoinSet,\nstate = Idle
+runtime --> API -- : session_id
+
+loop 0..*
+  ref over API, runtime, agent, session : agent turn
+end
+
+API -> runtime ++ : close(session_id)
+runtime -> runtime : state = Closing,\ncancel running turn
+runtime ->> agent : drop handle (requests closed)
+agent -->> runtime : task exited (join_next)
+destroy agent
+runtime -> runtime : remove state
+runtime --> API -- : ok
+@enduml

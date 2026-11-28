@@ -1,0 +1,76 @@
+@startuml runtime
+!include style.iuml
+
+title tosk-core::runtime
+
+class Runtime <<struct, Clone>> {
+  -control: mpsc::Sender<Command>
+  +{static} async start(events: mpsc::Sender<Event>) -> Result<Runtime, RuntimeError>
+  +async create(&self, workspace: PathBuf) -> Result<SessionId, RuntimeError>
+  +async open(&self, id: SessionId) -> Result<SessionId, RuntimeError>
+  +async send(&self, id: SessionId, text: String) -> Result<(), RuntimeError>
+  +async cancel(&self, id: SessionId) -> Result<(), RuntimeError>
+  +async close(&self, id: SessionId) -> Result<(), RuntimeError>
+  +async shutdown(&self)
+}
+
+class RuntimeActor <<struct>> {
+  -store: Arc<SessionStore>
+  -deps: AgentDeps
+  -sessions: HashMap<SessionId, SessionState>
+  {field} -agents: JoinSet<()>
+  -task_ids: HashMap<task::Id, SessionId>
+  -control: mpsc::Receiver<Command>
+  -agent_events: mpsc::Receiver<Event>
+  -events: mpsc::Sender<Event>
+  {field} -shutdown: Option<oneshot::Sender<()>>
+  -async run(self)
+}
+
+enum Command {
+  Create { workspace, reply: Reply<SessionId> }
+  Open { id, reply: Reply<SessionId> }
+  {field} Send { id, text, reply: Reply<()> }
+  {field} Cancel { id, reply: Reply<()> }
+  {field} Close { id, reply: Reply<()> }
+  {field} Shutdown { reply: oneshot::Sender<()> }
+  Loaded { id, result: Result<Session, SessionError>, reply: Reply<SessionId> }
+}
+
+enum SessionState {
+  Loading
+  {field} Idle(AgentHandle)
+  {field} Running(AgentHandle, CancellationToken)
+  {field} Closing(Reply<()>)
+}
+
+enum RuntimeError <<thiserror>> {
+  {field} Config(ConfigError)
+  {field} Prompt(PromptError)
+  {field} Llm(LlmError)
+  {field} Session(SessionError)
+  NotActive
+  Busy
+  ShuttingDown
+}
+
+class Settings <<config>>
+class SessionStore <<session>>
+class Session <<session>>
+class AgentDeps <<agent>>
+class AgentHandle <<agent>>
+class SessionId <<types>>
+class Event <<types>>
+
+Runtime ..> Command : sends
+Runtime ..> Settings : start loads
+RuntimeActor ..> Command : receives
+RuntimeActor o-- SessionStore
+RuntimeActor *-- AgentDeps
+RuntimeActor *-- "0..*" SessionState
+RuntimeActor ..> Event
+SessionState *-- AgentHandle
+Command ..> Session
+Runtime ..> SessionId
+Runtime ..> RuntimeError
+@enduml

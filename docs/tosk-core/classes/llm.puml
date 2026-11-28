@@ -1,0 +1,56 @@
+@startuml llm
+!include style.iuml
+
+title tosk-core::llm
+
+class LlmClient <<struct>> {
+  -client: genai::Client
+  -model: String
+  -options: ChatOptions
+  -context_window: u32
+  +{static} new(settings: &LlmSettings) -> Result<Self, LlmError>
+  +context_window(&self) -> u32
+  +async chat(&self, req: ChatRequest, cancel: CancellationToken) -> Result<ChatStream, LlmError>
+}
+
+class ChatRequest <<struct>> {
+  +system: String
+  +messages: Vec<Message>
+  +tools: Vec<ToolSpec>
+}
+
+class ChatStream <<type alias>> {
+  Pin<Box<dyn Stream<Item = Result<ChatChunk, LlmError>> + Send>>
+}
+
+enum ChatChunk {
+  {field} TextDelta(String)
+  {field} ToolCall(ToolCall)
+  {field} Usage(Usage)
+}
+
+enum LlmError <<thiserror>> {
+  {field} Http(String)
+  RateLimited
+  ContextOverflow
+  Cancelled
+  {field} Protocol(String)
+}
+
+class LlmSettings <<config>>
+class Message <<types>>
+class ToolSpec <<types>>
+class ToolCall <<types>>
+class Usage <<types>>
+
+LlmClient ..> LlmSettings
+LlmClient ..> ChatRequest
+LlmClient ..> ChatStream
+ChatStream ..> ChatChunk
+ChatStream ..> LlmError
+ChatRequest *-- Message
+ChatRequest *-- ToolSpec
+ChatChunk ..> ToolCall
+ChatChunk ..> Usage
+
+@enduml

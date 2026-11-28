@@ -2,9 +2,9 @@
 
 ```
 crates/
-  tosk-core/      lib - harness: loop, session, tools, llm, config
-  toskd/          bin - daemon, JSON-RPC wrapper on tosk-core
-  tosk-protocol/  lib - types JSON-RPC, common for toskd and tosk
+  tosk-core/      lib - harness, see docs/tosk-core/
+  toskd/          bin - daemon, JSON-RPC wrapper over tosk-core
+  tosk-protocol/  lib - JSON-RPC types shared by toskd and tosk
   tosk/           bin - TUI
 ```
 

@@ -1,0 +1,63 @@
+@startuml agent
+!include style.iuml
+
+title tosk-core::agent
+
+class Agent <<struct>> {
+  -session: Session
+  -deps: AgentDeps
+  -requests: mpsc::Receiver<RunRequest>
+  +{static} new(session: Session, deps: AgentDeps) -> (Agent, AgentHandle)
+  +async run(self)
+  -async turn(&mut self, text: String, cancel: CancellationToken) -> TurnOutcome
+}
+
+class AgentDeps <<struct, Clone>> {
+  +llm: Arc<LlmClient>
+  +prompts: Arc<Prompts>
+  +tools: Arc<ToolRegistry>
+  +settings: AgentSettings
+  +events: mpsc::Sender<Event>
+}
+
+class AgentHandle <<struct>> {
+  -requests: mpsc::Sender<RunRequest>
+  +run(&self, req: RunRequest) -> Result<(), Gone>
+}
+
+class RunRequest <<struct>> {
+  +text: String
+  +cancel: CancellationToken
+}
+
+enum TurnOutcome {
+  Finished
+  Cancelled
+  {field} Failed(AgentError)
+}
+
+enum AgentError <<thiserror>> {
+  {field} Llm(LlmError)
+  {field} Session(SessionError)
+  {field} Prompt(PromptError)
+}
+
+class Session <<session>>
+class LlmClient <<llm>>
+class Prompts <<prompts>>
+class ToolRegistry <<tools>>
+class Event <<types>>
+
+Agent *-- Session
+Agent *-- AgentDeps
+AgentDeps o-- LlmClient
+AgentDeps o-- Prompts
+AgentDeps o-- ToolRegistry
+AgentDeps ..> Event
+Agent ..> RunRequest
+Agent ..> TurnOutcome
+TurnOutcome *-- AgentError
+Agent ..> AgentHandle : new returns
+AgentHandle ..> RunRequest
+
+@enduml
