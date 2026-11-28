@@ -1,6 +1,7 @@
 use std::error::Error;
 use std::io::Write;
 use std::path::PathBuf;
+use std::process::ExitCode;
 
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::sync::mpsc;
@@ -9,25 +10,45 @@ use tosk_core::types::{Event, EventKind, SessionId};
 
 const USAGE: &str = "usage: tosk-dev [workspace] | tosk-dev --open <session-id>";
 
-/// Starts the runtime and runs an interactive session on stdin.
+/// Starts the program and prints the error if it fails.
+///
+/// - returns: process exit code.
+#[tokio::main]
+async fn main() -> ExitCode {
+    match run().await {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("error: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// Runs the interactive session.
 ///
 /// - returns: unit or an error.
-#[tokio::main]
-async fn main() -> Result<(), Box<dyn Error>> {
+async fn run() -> Result<(), Box<dyn Error>> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let (tx, mut events) = mpsc::channel(256);
     let runtime = Runtime::start(tx).await?;
 
-    let opened = match args.as_slice() {
-        [flag, id] if flag == "--open" => runtime.open(id.parse()?).await,
-        [workspace] if !workspace.starts_with('-') => {
-            runtime.create(PathBuf::from(workspace)).await
+    let opened: Result<SessionId, String> = match args.as_slice() {
+        [flag, id] => match id.parse() {
+            Ok(id) if flag == "--open" => runtime.open(id).await.map_err(|e| format!("{id}: {e}")),
+            _ => Err(USAGE.into()),
+        },
+        [workspace] if !workspace.starts_with('-') => runtime
+            .create(PathBuf::from(workspace))
+            .await
+            .map_err(|e| format!("{workspace}: {e}")),
+        [] => {
+            let cwd = std::env::current_dir()?;
+            runtime
+                .create(cwd.clone())
+                .await
+                .map_err(|e| format!("{}: {e}", cwd.display()))
         }
-        [] => runtime.create(std::env::current_dir()?).await,
-        _ => {
-            runtime.shutdown().await;
-            return Err(USAGE.into());
-        }
+        _ => Err(USAGE.into()),
     };
     let id = match opened {
         Ok(id) => id,
