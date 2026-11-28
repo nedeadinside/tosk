@@ -48,6 +48,11 @@ class ToolsSettings <<struct, Deserialize, Default>> {
   +command_timeout: Duration
 }
 
+class Dirs <<struct, Clone>> {
+  +tosk_home: PathBuf
+  +user_home: Option<PathBuf>
+}
+
 enum ConfigError <<thiserror>> {
   {field} Io(std::io::Error)
   {field} Parse(String)

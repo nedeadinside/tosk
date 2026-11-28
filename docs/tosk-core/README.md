@@ -14,9 +14,12 @@ Agent harness library. `toskd` calls it through `API` and gets events back throu
 | `prompts` | Built-in system and compaction prompts, optional override files, `AGENTS.md` instructions; builds the system prompt of a session |
 | `llm` | Requests to an OpenAI-compatible API; one client serves all sessions |
 | `tools` | Tool registry; tools run in the session workspace |
+| `memory` | Notes the agent saves for later sessions: global and per project, one Markdown file per note |
+| `skills` | Finds skills in `.agents/skills` directories and reads their files |
 | `config` | Settings from `config.toml`; the API key from the environment or `.env` |
 
 - Only `runtime` reads `config`. Everyone else gets settings in `init` or `spawn`.
+- `Runtime::start` builds `Dirs`: `tosk_home` is the absolute working directory (`std::env::current_dir()`), `user_home` is `std::env::home_dir()`. It passes them to `Runtime::start_with(settings, dirs, events)`, which hands them to `prompts` and `tools`. Tests, including the `toskd` ones, call `start_with` with temp directories, so they never read the real `~/.agents/skills` or write notes into the crate.
 - All sessions share one SQLite database: WAL mode, `busy_timeout`, and a writer pool with a single connection.
 - Several sessions may share one workspace, for example subagents.
 - `Events` is a bounded channel owned by `toskd`. `toskd` has to drain it in a separate task that never waits on `Runtime`, otherwise the actor stalls.
@@ -69,7 +72,7 @@ For development, point `TOSK_HOME` at a separate directory so test sessions don'
 ## System prompt
 
 - The built-in prompts live in `crates/tosk-core/prompts/` (`system.md`, `compaction.md`) and are compiled into the binary with `include_str!`.
-- `prompts.system` and `prompts.compaction` replace them. These files are read once in `Runtime::start`. A missing file is `PromptError::Missing`, and the runtime does not start.
+- `prompts.system` and `prompts.compaction` replace them. These files are read once in `Runtime::start_with`. A missing file is `PromptError::Missing`, and the runtime does not start.
 - The system prompt names no tools. The model gets the name and description of each tool in the tool specs, and advice for a tool belongs in its description.
 - `{workspace}` in the system prompt is replaced with the session workspace.
 - The system prompt of a session is built once, in the load task of `create` / `open`, and kept by the agent. Every turn and every compaction send the same text, so the provider can reuse its prompt cache. Edited `AGENTS.md` files apply the next time the session is loaded.
@@ -82,7 +85,7 @@ Instructions added to the system prompt:
 - Files that are missing or unreadable are skipped. A file found twice (same canonical path) is used once.
 - Later files are more specific. The prompt tells the model that they win on conflicts.
 - The files together may use `instructions.max_bytes`. The file that crosses the limit is cut at a UTF-8 character boundary, and later files are dropped.
-- Without any instruction file the system prompt is only the base text.
+- Without any instruction file there is no `# Instructions` section.
 
 Layout:
 
@@ -100,7 +103,103 @@ Layout:
 ## /home/user/project/AGENTS.md
 
 <contents>
+
+# Skills
+
+Skills available in this session. Load a skill before doing the task it describes.
+
+- git-release: Prepare release notes, version bumps and tags
+- pdf: Read, fill and merge PDF files
+
+# Memory
+
+Notes saved in earlier sessions. Read the full note when its description is relevant.
+
+## Global
+
+- code-comments: only one-sentence doc comments on functions
+
+## Project /home/user/project
+
+(no notes)
 ```
+
+- `# Instructions` is left out when there are no instruction files, `# Skills` when there are no skills.
+- `# Memory` is always there, with `(no notes)` under an empty scope, so the model knows both scopes exist. A `prompts.system` override gets the same sections; the system prompt is never only the base text.
+- Neither section names a tool. How to use the tools is in their descriptions.
+- There is no size limit for skills and memory.
+- Skills and notes are read in the load task, like `AGENTS.md`. A note saved or a skill added during a session shows up in the system prompt of the next load.
+
+## Memory
+
+The agent saves facts that should outlive a session and reads them back later.
+
+| Scope | Directory | Seen by |
+|---|---|---|
+| `global` | `<tosk_home>/memory/` | every session |
+| `project` | `<tosk_home>/projects/<project>/memory/` | sessions whose workspace has the same project root |
+
+- The project root is found the same way as for `AGENTS.md`: the nearest directory with `.git`, starting from the workspace and going up, otherwise the workspace itself. Sessions in different subdirectories of one repository share project notes.
+- `<project>` is the canonical project root with every `/` replaced by `-`: `/home/user/project` becomes `-home-user-project`.
+- Directories are created on the first `write`.
+- One note is one file `<name>.md`:
+
+```markdown
+---
+name: code-comments
+description: only one-sentence doc comments on functions
+---
+
+<text>
+```
+
+- `name` is 1 to 64 characters from `a-z`, `0-9` and `-`. Anything else is `ToolError::InvalidArgs`, so a name never leaves the directory.
+- Front matter of notes and of `SKILL.md` is read and written with `serde_yaml_ng` (MIT), so a description with `:` or quotes stays valid. Line breaks in `description` are replaced with spaces.
+- `write` goes to a temp file in the same directory and renames it over `<name>.md`, so a reader never sees half a note. Two sessions writing the same note: the last one wins.
+- There is no index file. The prompt section and `list` are built from the `*.md` files in the directory, sorted by name. The file name without `.md` is the note name; `name` in the front matter is written for people and ignored on reading. A file whose stem is not a valid name, or whose front matter doesn't parse or has no `description`, is skipped.
+- The user can edit or delete note files by hand.
+
+`memory` tool:
+
+| `action` | Other args | Result |
+|---|---|---|
+| `write` | `scope`, `name`, `description`, `content` | `saved <scope>/<name>`; replaces a note with the same name |
+| `read` | `scope`, `name` | `description` line, blank line, text |
+| `list` | `scope` (optional, both if omitted) | one line per note: `<scope>/<name>: <description>` |
+| `delete` | `scope`, `name` | `deleted <scope>/<name>` |
+
+- `read` and `delete` of a missing note are `ToolError::InvalidArgs` (`no note <scope>/<name>`).
+- Tool description, the advice the model gets: save facts that will matter in later sessions, such as user preferences and corrections (`global`) or project decisions and context not visible in the code (`project`); don't save what the repository or the conversation already holds; update an existing note instead of adding a near duplicate; delete a note that turned out wrong.
+
+## Skills
+
+A skill is a directory with `SKILL.md` and any other files it refers to (references, scripts, templates).
+
+Roots, from lowest to highest priority:
+
+1. `<user_home>/.agents/skills/`
+2. `.agents/skills/` in each directory from the project root down to the workspace, root first.
+
+- A root is used once by canonical path. If the project root is the user home, `~/.agents/skills` counts at its place in the project list.
+
+- Every direct subdirectory of a root that holds `SKILL.md` is one skill. Deeper directories are not searched.
+- `SKILL.md` starts with YAML front matter. `name` is the skill name; without it the directory name is used. `description` is required: a skill without it, or with front matter that doesn't parse, is skipped. Other keys are ignored.
+- Two skills with the same name: the one from the higher-priority root wins.
+- No other directories are searched.
+
+`skill` tool:
+
+| Args | Result |
+|---|---|
+| `name` | `Skill directory: <absolute path>`, blank line, `SKILL.md` without front matter, blank line, `Files:` and one line per other file of the skill (relative paths, sorted, hidden files and directories skipped) |
+| `name`, `file` | contents of `<skill directory>/<file>` |
+
+- Skills are found again on every call, with the same rules, from the workspace of the session.
+- An unknown name is `ToolError::InvalidArgs` (`no skill <name>`).
+- `file` is relative to the skill directory. The canonical path must stay inside the canonical skill directory, otherwise `ToolError::InvalidArgs`. A file that is not UTF-8 text is `ToolError::InvalidArgs` (`not a text file`).
+- `memory` and `skills` don't depend on `tools`: they return `io::Error`, with `ErrorKind::InvalidInput` for a bad name, a path outside the skill or a file that is not text, and the tools map that kind to `ToolError::InvalidArgs`.
+- Scripts of a skill are run with `shell`, using the path from `Skill directory`.
+- Tool description: load a skill listed in the system prompt before doing the task it describes; without `file` you get its instructions and the list of its files, with `file` one of those files.
 
 ## Startup / shutdown
 
@@ -158,6 +257,14 @@ Layout:
 ### tools
 
 ![tools](./classes/tools.png)
+
+### memory
+
+![memory](./classes/memory.png)
+
+### skills
+
+![skills](./classes/skills.png)
 
 ### config
 

@@ -1,0 +1,30 @@
+@startuml skills
+!include style.iuml
+
+title tosk-core::skills
+
+class SkillInfo <<struct>> {
+  +name: String
+  +description: String
+  +dir: PathBuf
+}
+
+class FrontMatter <<struct, Deserialize>> {
+  +name: Option<String>
+  +description: Option<String>
+}
+
+class "skills (module)" as module <<functions>> {
+  +{static} roots(dirs: &Dirs, workspace: &Path) -> Vec<PathBuf>
+  +async {static} find(dirs: &Dirs, workspace: &Path) -> Vec<SkillInfo>
+  +{static} split_front_matter(text: &str) -> Option<(FrontMatter, &str)>
+  +async {static} files(skill: &SkillInfo) -> io::Result<Vec<String>>
+  +async {static} read_file(skill: &SkillInfo, file: &str) -> io::Result<String>
+}
+
+class Dirs <<config>>
+
+module ..> SkillInfo
+module ..> FrontMatter
+module ..> Dirs
+@enduml

@@ -7,7 +7,7 @@ class Runtime <<struct, Clone>> {
   -control: mpsc::Sender<Command>
   -store: Arc<SessionStore>
   +{static} async start(events: mpsc::Sender<Event>) -> Result<Runtime, RuntimeError>
-  +{static} async start_with(settings: Settings, events: mpsc::Sender<Event>) -> Result<Runtime, RuntimeError>
+  +{static} async start_with(settings: Settings, dirs: Dirs, events: mpsc::Sender<Event>) -> Result<Runtime, RuntimeError>
   +async create(&self, workspace: PathBuf) -> Result<SessionId, RuntimeError>
   +async open(&self, id: SessionId) -> Result<SessionId, RuntimeError>
   +async send(&self, id: SessionId, text: String) -> Result<(), RuntimeError>
@@ -61,6 +61,7 @@ enum RuntimeError <<thiserror>> {
 }
 
 class Settings <<config>>
+class Dirs <<config>>
 class SessionStore <<session>>
 class Session <<session>>
 class AgentDeps <<agent>>

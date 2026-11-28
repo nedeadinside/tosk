@@ -7,7 +7,8 @@ class Prompts <<struct>> {
   -system: String
   -compaction: String
   -instructions: InstructionsSettings
-  +{static} new(prompts: &PromptsSettings, instructions: &InstructionsSettings) -> Result<Prompts, PromptError>
+  -dirs: Dirs
+  +{static} new(prompts: &PromptsSettings, instructions: &InstructionsSettings, dirs: &Dirs) -> Result<Prompts, PromptError>
   +async system_prompt(&self, workspace: &Path) -> String
   +compaction_prompt(&self) -> &str
   -async instructions(&self, workspace: &Path) -> Vec<(PathBuf, String)>
@@ -16,9 +17,9 @@ class Prompts <<struct>> {
 class "prompts (module)" as module <<functions>> {
   {static} SYSTEM: &str = include_str!("../prompts/system.md")
   {static} COMPACTION: &str = include_str!("../prompts/compaction.md")
-  -{static} project_root(workspace: &Path) -> PathBuf
+  +{static} project_root(workspace: &Path) -> PathBuf
   -{static} instruction_paths(global: &Path, workspace: &Path) -> Vec<PathBuf>
-  -{static} render(system: &str, workspace: &Path, files: &[(PathBuf, String)], max_bytes: usize) -> String
+  -{static} render(system: &str, workspace: &Path, files: &[(PathBuf, String)], max_bytes: usize, skills: &[SkillInfo], memory: &MemorySnapshot) -> String
 }
 
 enum PromptError <<thiserror>> {
@@ -28,10 +29,16 @@ enum PromptError <<thiserror>> {
 
 class PromptsSettings <<config>>
 class InstructionsSettings <<config>>
+class Dirs <<config>>
+class SkillInfo <<skills>>
+class MemorySnapshot <<memory>>
 
 Prompts ..> PromptsSettings
 Prompts *-- InstructionsSettings
 Prompts ..> PromptError
 Prompts ..> module
+Prompts *-- Dirs
+module ..> SkillInfo : skills::find
+module ..> MemorySnapshot : memory::snapshot
 
 @enduml
