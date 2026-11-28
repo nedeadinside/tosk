@@ -16,11 +16,11 @@ activate agent
 agent ->> runtime : event(compaction started)
 runtime ->> API : event(compaction started)
 
-agent -> session ++ : compact(llm, prompts, cancel token)
-session -> session : split(old, tail by tokens)
+agent -> session ++ : compact(llm, prompts, system prompt,\ntool specs, cancel token)
+session -> session : choose tail by tokens
 session -> prompts ++ : get compaction prompt
 return prompt
-session -> llm ++ : chat request(prompt, old messages)
+session -> llm ++ : chat request(system prompt, tool specs,\nfull history + compaction prompt)
 return summary
 break summary failed
   session --> agent : error

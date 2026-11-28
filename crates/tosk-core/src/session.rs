@@ -10,7 +10,7 @@ use tokio_util::sync::CancellationToken;
 use crate::config::SessionSettings;
 use crate::llm::{ChatChunk, ChatRequest, LlmClient, LlmError};
 use crate::prompts::{PromptError, Prompts};
-use crate::types::{Message, SessionId};
+use crate::types::{Message, SessionId, ToolSpec};
 
 const READER_CONNECTIONS: u32 = 4;
 
@@ -255,25 +255,33 @@ impl Session {
     ///
     /// - `llm`: llm client used for the summary.
     /// - `prompts`: prompts providing the compaction prompt.
+    /// - `system`: system prompt of the agent turn.
+    /// - `tools`: tool specs of the agent turn.
     /// - `cancel`: token that aborts the llm request.
     /// - returns: unit or `SessionError`.
     pub async fn compact(
         &mut self,
         llm: &LlmClient,
         prompts: &Prompts,
+        system: &str,
+        tools: &[ToolSpec],
         cancel: CancellationToken,
     ) -> Result<(), SessionError> {
-        let (rows, mut old): (Vec<i64>, Vec<Message>) =
+        let (rows, history): (Vec<i64>, Vec<Message>) =
             self.history_rows().await?.into_iter().unzip();
-        let start = self.tail_start(&old);
-        let tail = old.split_off(start);
-        if old.is_empty() {
+        let start = self.tail_start(&history);
+        if start == 0 {
             return Ok(());
         }
+        let tail = history[start..].to_vec();
+        let mut messages = history;
+        messages.push(Message::User {
+            text: prompts.compaction_prompt().await?,
+        });
         let req = ChatRequest {
-            system: prompts.compaction_prompt().await?,
-            messages: old,
-            tools: vec![],
+            system: system.to_string(),
+            messages,
+            tools: tools.to_vec(),
         };
         let mut stream = llm.chat(req, cancel).await?;
         let mut summary = String::new();
@@ -747,7 +755,7 @@ mod tests {
         let llm = LlmClient::new(&mock.settings()).unwrap();
 
         session
-            .compact(&llm, &f.prompts(), CancellationToken::new())
+            .compact(&llm, &f.prompts(), "sys", &[], CancellationToken::new())
             .await
             .unwrap();
 
@@ -768,16 +776,57 @@ mod tests {
         let requests = mock.requests();
         assert_eq!(requests.len(), 1);
         let sent = requests[0]["messages"].as_array().unwrap();
-        assert_eq!(sent.len(), 4);
         assert_eq!(sent[0]["role"], "system");
-        assert_eq!(sent[0]["content"], "summarize");
+        assert_eq!(sent[0]["content"], "sys");
         assert_eq!(sent[1]["role"], "user");
         assert_eq!(sent[1]["content"], "a".repeat(40));
-        assert_eq!(sent[2]["role"], "assistant");
         assert_eq!(sent[2]["content"], "b".repeat(40));
-        assert_eq!(sent[3]["role"], "user");
         assert_eq!(sent[3]["content"], "c".repeat(40));
+        assert!(sent.iter().any(|m| m["content"] == "e".repeat(40)));
+        let last = sent.last().unwrap();
+        assert_eq!(last["role"], "user");
+        assert_eq!(last["content"], "summarize");
         assert!(requests[0].get("tools").is_none());
+    }
+
+    #[tokio::test]
+    async fn compaction_request_extends_turn_request() {
+        let f = fixture(15).await;
+        let mut session = f.session().await;
+        append_all(&mut session, &compactable()).await;
+        let mock = MockLlm::start(vec![
+            MockReply::Text("turn".into()),
+            MockReply::Text("the summary".into()),
+        ])
+        .await;
+        let llm = LlmClient::new(&mock.settings()).unwrap();
+        let tools = vec![ToolSpec {
+            name: "shell".into(),
+            description: "run".into(),
+            parameters: json!({"type": "object", "properties": {}}),
+        }];
+
+        let req = ChatRequest {
+            system: "sys".into(),
+            messages: session.history().await.unwrap(),
+            tools: tools.clone(),
+        };
+        let mut stream = llm.chat(req, CancellationToken::new()).await.unwrap();
+        while stream.next().await.is_some() {}
+        session
+            .compact(&llm, &f.prompts(), "sys", &tools, CancellationToken::new())
+            .await
+            .unwrap();
+
+        let requests = mock.requests();
+        assert_eq!(requests.len(), 2);
+        let turn = requests[0]["messages"].as_array().unwrap();
+        let compaction = requests[1]["messages"].as_array().unwrap();
+        assert_eq!(compaction.len(), turn.len() + 1);
+        assert_eq!(&compaction[..turn.len()], &turn[..]);
+        assert_eq!(compaction[turn.len()]["content"], "summarize");
+        assert_eq!(requests[1]["tools"], requests[0]["tools"]);
+        assert_eq!(requests[1]["model"], requests[0]["model"]);
     }
 
     #[tokio::test]
@@ -790,7 +839,7 @@ mod tests {
         let llm = LlmClient::new(&mock.settings()).unwrap();
 
         session
-            .compact(&llm, &f.prompts(), CancellationToken::new())
+            .compact(&llm, &f.prompts(), "sys", &[], CancellationToken::new())
             .await
             .unwrap();
 
@@ -810,7 +859,7 @@ mod tests {
         let llm = LlmClient::new(&mock.settings()).unwrap();
 
         let err = session
-            .compact(&llm, &f.prompts(), CancellationToken::new())
+            .compact(&llm, &f.prompts(), "sys", &[], CancellationToken::new())
             .await
             .unwrap_err();
 
@@ -830,7 +879,7 @@ mod tests {
         let llm = LlmClient::new(&mock.settings()).unwrap();
 
         let err = session
-            .compact(&llm, &f.prompts(), CancellationToken::new())
+            .compact(&llm, &f.prompts(), "sys", &[], CancellationToken::new())
             .await
             .unwrap_err();
 
@@ -852,7 +901,7 @@ mod tests {
         let llm = LlmClient::new(&mock.settings()).unwrap();
 
         session
-            .compact(&llm, &f.prompts(), CancellationToken::new())
+            .compact(&llm, &f.prompts(), "sys", &[], CancellationToken::new())
             .await
             .unwrap();
         append_all(&mut session, &[user("next"), assistant("reply", None)]).await;
@@ -883,7 +932,7 @@ mod tests {
         let llm = LlmClient::new(&mock.settings()).unwrap();
 
         session
-            .compact(&llm, &f.prompts(), CancellationToken::new())
+            .compact(&llm, &f.prompts(), "sys", &[], CancellationToken::new())
             .await
             .unwrap();
         let mut expected = vec![Message::Compaction {
@@ -895,7 +944,7 @@ mod tests {
         let extra = user(&"g".repeat(40));
         session.append(extra.clone()).await.unwrap();
         session
-            .compact(&llm, &f.prompts(), CancellationToken::new())
+            .compact(&llm, &f.prompts(), "sys", &[], CancellationToken::new())
             .await
             .unwrap();
 
@@ -915,9 +964,11 @@ mod tests {
         let requests = mock.requests();
         assert_eq!(requests.len(), 2);
         let sent = requests[1]["messages"].as_array().unwrap();
-        assert_eq!(sent.len(), 3);
+        assert_eq!(sent.len(), 7);
         assert!(sent[1]["content"].as_str().unwrap().ends_with("first"));
         assert_eq!(sent[2]["content"], "d".repeat(40));
+        assert_eq!(sent[5]["content"], "g".repeat(40));
+        assert_eq!(sent[6]["content"], "summarize");
 
         session.append(user("last")).await.unwrap();
         expected.push(user("last"));
@@ -933,7 +984,7 @@ mod tests {
         let llm = LlmClient::new(&mock.settings()).unwrap();
 
         session
-            .compact(&llm, &f.prompts(), CancellationToken::new())
+            .compact(&llm, &f.prompts(), "sys", &[], CancellationToken::new())
             .await
             .unwrap();
 
@@ -968,7 +1019,7 @@ mod tests {
         let llm = LlmClient::new(&mock.settings()).unwrap();
 
         session
-            .compact(&llm, &f.prompts(), CancellationToken::new())
+            .compact(&llm, &f.prompts(), "sys", &[], CancellationToken::new())
             .await
             .unwrap();
         append_all(&mut session, &[user("abcdefgh"), assistant("abcd", None)]).await;

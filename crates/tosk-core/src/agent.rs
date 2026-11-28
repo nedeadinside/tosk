@@ -9,7 +9,7 @@ use crate::llm::{ChatChunk, ChatRequest, LlmClient, LlmError};
 use crate::prompts::{PromptError, Prompts};
 use crate::session::{Session, SessionError};
 use crate::tools::{ToolContext, ToolRegistry};
-use crate::types::{Event, EventKind, Message, ToolCall, ToolResult, ToolStatus, Usage};
+use crate::types::{Event, EventKind, Message, ToolCall, ToolResult, ToolSpec, ToolStatus, Usage};
 
 pub struct Agent {
     session: Session,
@@ -126,7 +126,7 @@ impl Agent {
                 return Ok(TurnOutcome::Cancelled);
             }
             if self.session.over_limit(self.deps.llm.context_window())
-                && !self.compact(cancel).await?
+                && !self.compact(&system, &specs, cancel).await?
             {
                 return Ok(TurnOutcome::Cancelled);
             }
@@ -166,13 +166,26 @@ impl Agent {
 
     /// Compacts the session history and reports progress as events.
     ///
+    /// - `system`: system prompt of the turn.
+    /// - `specs`: tool specs of the turn.
     /// - `cancel`: token that aborts the compaction.
     /// - returns: `false` if the turn was cancelled, or `AgentError`.
-    async fn compact(&mut self, cancel: &CancellationToken) -> Result<bool, AgentError> {
+    async fn compact(
+        &mut self,
+        system: &str,
+        specs: &[ToolSpec],
+        cancel: &CancellationToken,
+    ) -> Result<bool, AgentError> {
         self.emit(EventKind::CompactionStarted).await;
         let result = self
             .session
-            .compact(&self.deps.llm, &self.deps.prompts, cancel.clone())
+            .compact(
+                &self.deps.llm,
+                &self.deps.prompts,
+                system,
+                specs,
+                cancel.clone(),
+            )
             .await;
         match result {
             Ok(()) => {
