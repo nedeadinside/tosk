@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use futures::StreamExt;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
 use crate::config::AgentSettings;
@@ -9,13 +9,16 @@ use crate::llm::{ChatChunk, ChatRequest, LlmClient, LlmError};
 use crate::prompts::Prompts;
 use crate::session::{Session, SessionError};
 use crate::tools::{ToolContext, ToolRegistry};
-use crate::types::{Event, EventKind, Message, ToolCall, ToolResult, ToolSpec, ToolStatus, Usage};
+use crate::types::{
+    Event, EventKind, Message, RewindMode, Rewound, ToolCall, ToolResult, ToolSpec, ToolStatus,
+    Usage,
+};
 
 pub struct Agent {
     session: Session,
     system: String,
     deps: AgentDeps,
-    requests: mpsc::UnboundedReceiver<RunRequest>,
+    requests: mpsc::UnboundedReceiver<AgentRequest>,
 }
 
 #[derive(Clone)]
@@ -29,13 +32,26 @@ pub struct AgentDeps {
 
 #[derive(Debug, Clone)]
 pub struct AgentHandle {
-    requests: mpsc::UnboundedSender<RunRequest>,
+    requests: mpsc::UnboundedSender<AgentRequest>,
+}
+
+#[derive(Debug)]
+pub enum AgentRequest {
+    Run(RunRequest),
+    Rewind(RewindRequest),
 }
 
 #[derive(Debug, Clone)]
 pub struct RunRequest {
     pub text: String,
     pub cancel: CancellationToken,
+}
+
+#[derive(Debug)]
+pub struct RewindRequest {
+    pub index: usize,
+    pub mode: RewindMode,
+    pub reply: oneshot::Sender<Result<Rewound, SessionError>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
@@ -82,16 +98,32 @@ impl Agent {
         (agent, AgentHandle { requests: tx })
     }
 
-    /// Runs turns for incoming requests until every handle is dropped.
+    /// Runs turns and rewinds for incoming requests until every handle is dropped.
     pub async fn run(mut self) {
-        while let Some(req) = self.requests.recv().await {
-            let kind = match self.turn(req.text, req.cancel).await {
-                TurnOutcome::Finished => EventKind::TurnFinished,
-                TurnOutcome::Cancelled => EventKind::TurnCancelled,
-                TurnOutcome::Failed(e) => EventKind::TurnFailed(e.to_string()),
-            };
-            self.emit(kind).await;
+        while let Some(request) = self.requests.recv().await {
+            match request {
+                AgentRequest::Run(req) => {
+                    let kind = match self.turn(req.text, req.cancel).await {
+                        TurnOutcome::Finished => EventKind::TurnFinished,
+                        TurnOutcome::Cancelled => EventKind::TurnCancelled,
+                        TurnOutcome::Failed(e) => EventKind::TurnFailed(e.to_string()),
+                    };
+                    self.emit(kind).await;
+                }
+                AgentRequest::Rewind(req) => self.rewind(req).await,
+            }
         }
+    }
+
+    /// Rewinds the session, sends `EventKind::Rewound` on success and replies with the result.
+    ///
+    /// - `req`: message index, mode and reply sender.
+    async fn rewind(&mut self, req: RewindRequest) {
+        let result = self.session.rewind(req.index, req.mode).await;
+        if result.is_ok() {
+            self.emit(EventKind::Rewound).await;
+        }
+        let _ = req.reply.send(result);
     }
 
     /// Runs one agent turn for a user message.
@@ -301,7 +333,17 @@ impl AgentHandle {
     /// - `req`: user message and cancel token.
     /// - returns: unit or `Gone`.
     pub fn run(&self, req: RunRequest) -> Result<(), Gone> {
-        self.requests.send(req).map_err(|_| Gone)
+        self.requests.send(AgentRequest::Run(req)).map_err(|_| Gone)
+    }
+
+    /// Queues a rewind request for the agent.
+    ///
+    /// - `req`: message index, mode and reply sender.
+    /// - returns: unit or `Gone`.
+    pub fn rewind(&self, req: RewindRequest) -> Result<(), Gone> {
+        self.requests
+            .send(AgentRequest::Rewind(req))
+            .map_err(|_| Gone)
     }
 }
 
@@ -446,6 +488,18 @@ mod tests {
                 })
                 .unwrap();
             cancel
+        }
+
+        fn rewind(
+            &self,
+            index: usize,
+            mode: RewindMode,
+        ) -> oneshot::Receiver<Result<Rewound, SessionError>> {
+            let (reply, result) = oneshot::channel();
+            self.handle
+                .rewind(RewindRequest { index, mode, reply })
+                .unwrap();
+            result
         }
 
         async fn next(&mut self) -> EventKind {
@@ -958,5 +1012,118 @@ mod tests {
                 .iter()
                 .all(|r| r["messages"][0]["content"] == SYSTEM)
         );
+    }
+
+    async fn two_turn_session(h: &Harness) -> Session {
+        let mut session = h.session().await;
+        for msg in [
+            user("one"),
+            Message::Assistant {
+                text: "a1".into(),
+                tool_calls: vec![],
+                usage: None,
+            },
+            user("two"),
+            Message::Assistant {
+                text: "a2".into(),
+                tool_calls: vec![],
+                usage: None,
+            },
+        ] {
+            session.append(msg).await.unwrap();
+        }
+        session
+    }
+
+    #[tokio::test]
+    async fn rewind_replies_and_emits_event() {
+        let h = harness().await;
+        let mock = MockLlm::start(vec![]).await;
+        let mut agent = h.start(two_turn_session(&h).await, &mock.settings(), 10);
+
+        let reply = agent.rewind(2, RewindMode::All);
+        assert_eq!(agent.next().await, EventKind::Rewound);
+        let rewound = timeout(WAIT, reply).await.unwrap().unwrap().unwrap();
+
+        assert_eq!(
+            rewound,
+            Rewound {
+                text: "two".into(),
+                files: vec![],
+            }
+        );
+        assert_eq!(h.history(agent.id).await.len(), 2);
+        assert!(mock.requests().is_empty());
+    }
+
+    #[tokio::test]
+    async fn rewind_error_replies_without_event() {
+        let h = harness().await;
+        let mock = MockLlm::start(vec![]).await;
+        let mut agent = h.start(two_turn_session(&h).await, &mock.settings(), 10);
+
+        let reply = agent.rewind(1, RewindMode::All);
+        let result = timeout(WAIT, reply).await.unwrap().unwrap();
+
+        assert!(matches!(result, Err(SessionError::InvalidIndex)));
+        assert!(agent.events.try_recv().is_err());
+        assert_eq!(h.history(agent.id).await.len(), 4);
+    }
+
+    #[tokio::test]
+    async fn rewind_runs_after_queued_turn() {
+        let h = harness().await;
+        let mock = MockLlm::start(vec![MockReply::Text("hello".into())]).await;
+        let mut agent = h.start(h.session().await, &mock.settings(), 10);
+
+        agent.send("hi");
+        let reply = agent.rewind(0, RewindMode::Conversation);
+        let events = agent.turn_events().await;
+        assert_eq!(events.last(), Some(&EventKind::TurnFinished));
+        assert_eq!(agent.next().await, EventKind::Rewound);
+        let rewound = timeout(WAIT, reply).await.unwrap().unwrap().unwrap();
+
+        assert_eq!(rewound.text, "hi");
+        assert!(h.history(agent.id).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn turn_after_rewind_sends_shorter_history() {
+        let h = harness().await;
+        let mock = MockLlm::start(vec![MockReply::Text("again".into())]).await;
+        let mut agent = h.start(two_turn_session(&h).await, &mock.settings(), 10);
+
+        let reply = agent.rewind(2, RewindMode::All);
+        assert_eq!(agent.next().await, EventKind::Rewound);
+        timeout(WAIT, reply).await.unwrap().unwrap().unwrap();
+        agent.send("three");
+        agent.turn_events().await;
+
+        let requests = mock.requests();
+        let sent: Vec<&str> = requests[0]["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|m| m["content"].as_str())
+            .collect();
+        assert_eq!(sent, vec![SYSTEM, "one", "a1", "three"]);
+    }
+
+    #[tokio::test]
+    async fn rewind_after_agent_finished_is_gone() {
+        let h = harness().await;
+        let mock = MockLlm::start(vec![]).await;
+        let agent = h.start(h.session().await, &mock.settings(), 10);
+
+        agent.task.abort();
+        let _ = timeout(WAIT, agent.task).await.unwrap();
+
+        let (reply, _result) = oneshot::channel();
+        let req = RewindRequest {
+            index: 0,
+            mode: RewindMode::All,
+            reply,
+        };
+        assert_eq!(agent.handle.rewind(req), Err(Gone));
     }
 }

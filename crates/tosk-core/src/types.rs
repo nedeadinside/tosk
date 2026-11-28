@@ -127,6 +127,7 @@ pub enum EventKind {
     TurnFinished,
     TurnCancelled,
     TurnFailed(String),
+    Rewound,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

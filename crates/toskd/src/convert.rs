@@ -122,6 +122,7 @@ pub fn event(event: core_types::Event) -> proto::Event {
         core_types::EventKind::TurnFinished => proto::EventKind::TurnFinished,
         core_types::EventKind::TurnCancelled => proto::EventKind::TurnCancelled,
         core_types::EventKind::TurnFailed(error) => proto::EventKind::TurnFailed { error },
+        core_types::EventKind::Rewound => proto::EventKind::Rewound,
     };
     proto::Event {
         session_id: session_id(event.session_id),
@@ -379,6 +380,7 @@ mod tests {
                 error: "boom".into(),
             },
         );
+        check_event(core_types::EventKind::Rewound, proto::EventKind::Rewound);
     }
 
     #[test]
