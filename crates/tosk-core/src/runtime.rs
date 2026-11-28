@@ -13,7 +13,7 @@ use crate::llm::{LlmClient, LlmError};
 use crate::prompts::{PromptError, Prompts};
 use crate::session::{Session, SessionError, SessionStore};
 use crate::tools::ToolRegistry;
-use crate::types::{Event, EventKind, SessionId};
+use crate::types::{Event, EventKind, Message, SessionId, SessionInfo};
 
 const CONTROL_CAPACITY: usize = 64;
 
@@ -22,6 +22,7 @@ const AGENT_EVENTS_CAPACITY: usize = 256;
 #[derive(Clone)]
 pub struct Runtime {
     control: mpsc::Sender<Command>,
+    store: Arc<SessionStore>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -117,12 +118,12 @@ impl Runtime {
     ) -> Result<Runtime, RuntimeError> {
         let llm = LlmClient::new(&settings.llm)?;
         let prompts = Prompts::new(&settings.prompts)?;
-        let store = SessionStore::open(&settings.session).await?;
+        let store = Arc::new(SessionStore::open(&settings.session).await?);
         let tools = ToolRegistry::new(&settings.tools);
         let (agent_tx, agent_events) = mpsc::channel(AGENT_EVENTS_CAPACITY);
         let (control_tx, control) = mpsc::channel(CONTROL_CAPACITY);
         let actor = RuntimeActor {
-            store: Arc::new(store),
+            store: store.clone(),
             deps: AgentDeps {
                 llm: Arc::new(llm),
                 prompts: Arc::new(prompts),
@@ -143,6 +144,7 @@ impl Runtime {
         tokio::spawn(actor.run());
         Ok(Runtime {
             control: control_tx,
+            store,
         })
     }
 
@@ -186,6 +188,21 @@ impl Runtime {
     /// - returns: unit or `RuntimeError`.
     pub async fn close(&self, id: SessionId) -> Result<(), RuntimeError> {
         self.call(|reply| Command::Close { id, reply }).await
+    }
+
+    /// Lists all stored sessions, most recently active first.
+    ///
+    /// - returns: `SessionInfo` list or `RuntimeError`.
+    pub async fn list(&self) -> Result<Vec<SessionInfo>, RuntimeError> {
+        Ok(self.store.list().await?)
+    }
+
+    /// Reads every stored message of a session.
+    ///
+    /// - `id`: session id.
+    /// - returns: messages in order or `RuntimeError`.
+    pub async fn history(&self, id: SessionId) -> Result<Vec<Message>, RuntimeError> {
+        Ok(self.store.messages(id).await?)
     }
 
     /// Stops the runtime and waits until it has finished.
@@ -485,7 +502,6 @@ mod tests {
     use super::*;
     use crate::config::{AgentSettings, PromptsSettings, SessionSettings, ToolsSettings};
     use crate::testing::{MockLlm, MockReply, write_prompts};
-    use crate::types::Message;
     use std::time::{Duration, Instant};
     use tempfile::TempDir;
     use tokio::task::JoinHandle;
@@ -834,6 +850,89 @@ mod tests {
             .unwrap()
             .unwrap();
         timeout(WAIT, store.close()).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn history_after_finished_turn() {
+        let mock = MockLlm::start(vec![MockReply::Text("hello".into())]).await;
+        let mut h = harness(&mock).await;
+        let id = h.create().await;
+        h.send(id, "hi").await.unwrap();
+        h.turn(id).await;
+
+        let history = timeout(WAIT, h.runtime.history(id)).await.unwrap().unwrap();
+        assert_eq!(history.len(), 2);
+        assert_eq!(history[0], Message::User { text: "hi".into() });
+        assert!(matches!(&history[1], Message::Assistant { text, .. } if text == "hello"));
+        h.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn history_while_turn_is_running() {
+        let mock = MockLlm::start(vec![MockReply::Hang]).await;
+        let mut h = harness(&mock).await;
+        let id = h.create().await;
+        h.send(id, "wait").await.unwrap();
+        wait_requests(&mock, 1).await;
+
+        let history = timeout(WAIT, h.runtime.history(id)).await.unwrap().unwrap();
+        assert_eq!(
+            history,
+            vec![Message::User {
+                text: "wait".into()
+            }]
+        );
+        timeout(WAIT, h.runtime.cancel(id)).await.unwrap().unwrap();
+        assert_eq!(h.turn(id).await, vec![EventKind::TurnCancelled]);
+        h.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn history_of_closed_session() {
+        let mock = MockLlm::start(vec![]).await;
+        let mut h = harness(&mock).await;
+        let id = h.create().await;
+        h.send(id, "hi").await.unwrap();
+        h.turn(id).await;
+        timeout(WAIT, h.runtime.close(id)).await.unwrap().unwrap();
+
+        let history = timeout(WAIT, h.runtime.history(id)).await.unwrap().unwrap();
+        assert_eq!(history.len(), 2);
+        assert_eq!(history[0], Message::User { text: "hi".into() });
+        h.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn history_of_unknown_session_is_not_found() {
+        let mock = MockLlm::start(vec![]).await;
+        let h = harness(&mock).await;
+
+        let result = timeout(WAIT, h.runtime.history(SessionId::new()))
+            .await
+            .unwrap();
+        assert!(matches!(
+            result,
+            Err(RuntimeError::Session(SessionError::NotFound))
+        ));
+        h.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn list_returns_created_sessions() {
+        let mock = MockLlm::start(vec![]).await;
+        let h = harness(&mock).await;
+        let first = h.create().await;
+        let second = h.create().await;
+
+        let list = timeout(WAIT, h.runtime.list()).await.unwrap().unwrap();
+        let mut ids: Vec<SessionId> = list.iter().map(|s| s.id).collect();
+        ids.sort_by_key(|id| id.0);
+        let mut expected = vec![first, second];
+        expected.sort_by_key(|id| id.0);
+        assert_eq!(ids, expected);
+        let workspace = std::fs::canonicalize(&h.workspace).unwrap();
+        assert!(list.iter().all(|s| s.workspace == workspace));
+        h.shutdown().await;
     }
 
     #[tokio::test]
