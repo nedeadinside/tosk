@@ -6,6 +6,7 @@ title tosk: tab states
 
 [*] --> Draft : start, Alt+T
 [*] --> Opening : picker Enter\n/ session/open
+[*] --> Disconnected : picker Enter\nwhile disconnected
 Draft --> Creating : Enter\n/ session/create
 Creating --> Running : create ok\n/ session/send ok,\nno turn_* meanwhile
 Creating --> Draft : create error\n/ flash, text back
