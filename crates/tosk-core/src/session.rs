@@ -16,7 +16,7 @@ const READER_CONNECTIONS: u32 = 4;
 
 const SCHEMA: [&str; 3] = [
     "CREATE TABLE IF NOT EXISTS sessions (id TEXT PRIMARY KEY, workspace TEXT NOT NULL, created_at INTEGER NOT NULL)",
-    "CREATE TABLE IF NOT EXISTS messages (id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT NOT NULL REFERENCES sessions(id), kind TEXT NOT NULL, body TEXT NOT NULL, keep_from INTEGER)",
+    "CREATE TABLE IF NOT EXISTS messages (id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT NOT NULL REFERENCES sessions(id), kind TEXT NOT NULL, body TEXT NOT NULL)",
     "CREATE INDEX IF NOT EXISTS messages_session_id ON messages (session_id, id)",
 ];
 
@@ -26,16 +26,7 @@ const SELECT_WORKSPACE: &str = "SELECT workspace FROM sessions WHERE id = ?";
 
 const INSERT_MESSAGE: &str = "INSERT INTO messages (session_id, kind, body) VALUES (?, ?, ?)";
 
-const INSERT_COMPACTION: &str =
-    "INSERT INTO messages (session_id, kind, body, keep_from) VALUES (?, ?, ?, ?)";
-
-const UPDATE_KEEP_FROM: &str = "UPDATE messages SET keep_from = id WHERE id = ?";
-
-const SELECT_LAST_COMPACTION: &str = "SELECT id, body, COALESCE(keep_from, id) FROM messages WHERE session_id = ? AND kind = 'compaction' ORDER BY id DESC LIMIT 1";
-
-const SELECT_ALL: &str = "SELECT id, body FROM messages WHERE session_id = ? ORDER BY id";
-
-const SELECT_KEPT: &str = "SELECT id, body FROM messages WHERE session_id = ? AND id >= ? AND kind != 'compaction' ORDER BY id";
+const SELECT_HISTORY: &str = "SELECT body FROM messages WHERE session_id = ? AND id >= (SELECT COALESCE(MAX(id), 0) FROM messages WHERE session_id = ? AND kind = 'compaction') ORDER BY id";
 
 #[derive(Debug)]
 pub struct SessionStore {
@@ -204,43 +195,13 @@ impl Session {
     ///
     /// - returns: messages in order or `SessionError`.
     pub async fn history(&self) -> Result<Vec<Message>, SessionError> {
-        Ok(self
-            .history_rows()
-            .await?
-            .into_iter()
-            .map(|(_, msg)| msg)
-            .collect())
-    }
-
-    /// Reads the session history starting from the last compaction together with row ids.
-    ///
-    /// - returns: row ids and messages in order or `SessionError`.
-    async fn history_rows(&self) -> Result<Vec<(i64, Message)>, SessionError> {
         let id = self.id.to_string();
-        let last: Option<(i64, String, i64)> = sqlx::query_as(SELECT_LAST_COMPACTION)
+        let rows: Vec<String> = sqlx::query_scalar(SELECT_HISTORY)
             .bind(&id)
-            .fetch_optional(&self.store.reader)
+            .bind(&id)
+            .fetch_all(&self.store.reader)
             .await?;
-        let rows: Vec<(i64, String)> = match &last {
-            None => {
-                sqlx::query_as(SELECT_ALL)
-                    .bind(&id)
-                    .fetch_all(&self.store.reader)
-                    .await?
-            }
-            Some((_, _, keep_from)) => {
-                sqlx::query_as(SELECT_KEPT)
-                    .bind(&id)
-                    .bind(keep_from)
-                    .fetch_all(&self.store.reader)
-                    .await?
-            }
-        };
-        last.map(|(row, body, _)| (row, body))
-            .into_iter()
-            .chain(rows)
-            .map(|(row, body)| Ok((row, decode(&body)?)))
-            .collect()
+        rows.iter().map(|body| decode(body)).collect()
     }
 
     /// Checks whether the session exceeds the compaction threshold.
@@ -251,7 +212,7 @@ impl Session {
         self.tokens as f32 > self.store.settings.compaction_threshold * context_window as f32
     }
 
-    /// Replaces old history with a summary produced by the llm.
+    /// Replaces the history with a summary and the last user message asked again.
     ///
     /// - `llm`: llm client used for the summary.
     /// - `prompts`: prompts providing the compaction prompt.
@@ -267,13 +228,19 @@ impl Session {
         tools: &[ToolSpec],
         cancel: CancellationToken,
     ) -> Result<(), SessionError> {
-        let (rows, history): (Vec<i64>, Vec<Message>) =
-            self.history_rows().await?.into_iter().unzip();
-        let start = self.tail_start(&history);
-        if start == 0 {
+        let history = self.history().await?;
+        let Some(user) = history
+            .iter()
+            .rev()
+            .find(|msg| matches!(msg, Message::User { .. }))
+            .cloned()
+        else {
+            return Ok(());
+        };
+        let skip = usize::from(matches!(history.first(), Some(Message::Compaction { .. })));
+        if history.len() <= skip + 1 {
             return Ok(());
         }
-        let tail = history[start..].to_vec();
         let mut messages = history;
         messages.push(Message::User {
             text: prompts.compaction_prompt().await?,
@@ -293,47 +260,20 @@ impl Session {
         if summary.trim().is_empty() {
             return Err(LlmError::Protocol("empty summary".into()).into());
         }
-        let compaction = Message::Compaction { summary };
-        let (kind, body) = encode(&compaction)?;
-        let keep_from = rows.get(start).copied();
+        let history = [Message::Compaction { summary }, user];
         let mut tx = self.store.writer.begin().await?;
-        let row = sqlx::query(INSERT_COMPACTION)
-            .bind(self.id.to_string())
-            .bind(kind)
-            .bind(body)
-            .bind(keep_from)
-            .execute(&mut *tx)
-            .await?
-            .last_insert_rowid();
-        if keep_from.is_none() {
-            sqlx::query(UPDATE_KEEP_FROM)
-                .bind(row)
+        for msg in &history {
+            let (kind, body) = encode(msg)?;
+            sqlx::query(INSERT_MESSAGE)
+                .bind(self.id.to_string())
+                .bind(kind)
+                .bind(body)
                 .execute(&mut *tx)
                 .await?;
         }
         tx.commit().await?;
-        let mut history = vec![compaction];
-        history.extend(tail);
         self.tokens = Self::count_tokens(&history);
         Ok(())
-    }
-
-    /// Finds the index where the kept tail of the history begins.
-    ///
-    /// - `history`: current session history.
-    /// - returns: index of the first tail message.
-    fn tail_start(&self, history: &[Message]) -> usize {
-        let mut start = history.len();
-        let mut sum = 0u32;
-        while start > 0 && sum < self.store.settings.tail_tokens {
-            start -= 1;
-            sum = sum.saturating_add(Self::estimate_tokens(&history[start]));
-        }
-        while start > 0 && start < history.len() && matches!(history[start], Message::ToolResult(_))
-        {
-            start -= 1;
-        }
-        start
     }
 
     /// Counts the tokens of a history.
@@ -434,7 +374,7 @@ mod tests {
         workspace: PathBuf,
     }
 
-    async fn fixture(tail_tokens: u32) -> Fixture {
+    async fn fixture() -> Fixture {
         let dir = tempfile::tempdir().unwrap();
         let workspace = dir.path().join("ws");
         std::fs::create_dir(&workspace).unwrap();
@@ -442,7 +382,6 @@ mod tests {
             db_path: dir.path().join("tosk.db"),
             busy_timeout: Duration::from_secs(5),
             compaction_threshold: 0.5,
-            tail_tokens,
         };
         let store = Arc::new(SessionStore::open(&settings).await.unwrap());
         Fixture {
@@ -542,7 +481,7 @@ mod tests {
 
     #[tokio::test]
     async fn open_creates_db_in_wal_mode() {
-        let f = fixture(10).await;
+        let f = fixture().await;
         assert!(f.dir.path().join("tosk.db").is_file());
         let mode: String = sqlx::query_scalar("PRAGMA journal_mode")
             .fetch_one(&f.store.reader)
@@ -554,7 +493,7 @@ mod tests {
 
     #[tokio::test]
     async fn create_and_load_roundtrip() {
-        let f = fixture(10).await;
+        let f = fixture().await;
         let created = f.session().await;
         assert_eq!(created.tokens(), 0);
         assert_eq!(
@@ -569,7 +508,7 @@ mod tests {
 
     #[tokio::test]
     async fn create_rejects_missing_dir_and_file() {
-        let f = fixture(10).await;
+        let f = fixture().await;
         let file = f.dir.path().join("file.txt");
         std::fs::write(&file, "x").unwrap();
         for path in [f.dir.path().join("missing"), file] {
@@ -580,14 +519,14 @@ mod tests {
 
     #[tokio::test]
     async fn load_unknown_is_not_found() {
-        let f = fixture(10).await;
+        let f = fixture().await;
         let err = f.store.load(SessionId::new()).await.unwrap_err();
         assert!(matches!(err, SessionError::NotFound));
     }
 
     #[tokio::test]
     async fn load_after_workspace_deleted_is_invalid() {
-        let f = fixture(10).await;
+        let f = fixture().await;
         let session = f.session().await;
         std::fs::remove_dir(&f.workspace).unwrap();
         let err = f.store.load(session.id()).await.unwrap_err();
@@ -596,7 +535,7 @@ mod tests {
 
     #[tokio::test]
     async fn history_keeps_order_and_all_variants() {
-        let f = fixture(10).await;
+        let f = fixture().await;
         let mut session = f.session().await;
         let messages = vec![
             Message::Compaction {
@@ -624,7 +563,7 @@ mod tests {
 
     #[tokio::test]
     async fn history_starts_at_last_compaction() {
-        let f = fixture(10).await;
+        let f = fixture().await;
         let mut session = f.session().await;
         let compaction = Message::Compaction {
             summary: "second".into(),
@@ -650,7 +589,7 @@ mod tests {
 
     #[tokio::test]
     async fn history_is_isolated_between_sessions() {
-        let f = fixture(10).await;
+        let f = fixture().await;
         let mut a = f.session().await;
         let mut b = f.session().await;
         a.append(user("a1")).await.unwrap();
@@ -697,7 +636,7 @@ mod tests {
 
     #[tokio::test]
     async fn usage_resets_token_count() {
-        let f = fixture(10).await;
+        let f = fixture().await;
         let mut session = f.session().await;
         session.append(user(&"a".repeat(40))).await.unwrap();
         assert_eq!(session.tokens(), 10);
@@ -720,7 +659,7 @@ mod tests {
 
     #[tokio::test]
     async fn load_recomputes_incremental_tokens() {
-        let f = fixture(10).await;
+        let f = fixture().await;
         let mut session = f.session().await;
         append_all(&mut session, &compactable()).await;
         assert_eq!(session.tokens(), 161);
@@ -735,7 +674,7 @@ mod tests {
 
     #[tokio::test]
     async fn over_limit_is_strictly_above_threshold() {
-        let f = fixture(10).await;
+        let f = fixture().await;
         let mut session = f.session().await;
         session.append(user(&"a".repeat(400))).await.unwrap();
         assert_eq!(session.tokens(), 100);
@@ -746,11 +685,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn compact_summarizes_old_and_keeps_tail() {
-        let f = fixture(15).await;
+    async fn compact_keeps_summary_and_last_user_message() {
+        let f = fixture().await;
         let mut session = f.session().await;
-        let messages = compactable();
-        append_all(&mut session, &messages).await;
+        append_all(&mut session, &compactable()).await;
         let mock = MockLlm::start(vec![MockReply::Text("the summary".into())]).await;
         let llm = LlmClient::new(&mock.settings()).unwrap();
 
@@ -759,15 +697,17 @@ mod tests {
             .await
             .unwrap();
 
-        let history = session.history().await.unwrap();
-        let mut expected = vec![Message::Compaction {
-            summary: "the summary".into(),
-        }];
-        expected.extend_from_slice(&messages[3..]);
-        assert_eq!(history, expected);
-        assert!(!matches!(history[1], Message::ToolResult(_)));
-        assert_eq!(f.row_count(session.id()).await, 7);
-        assert_eq!(session.tokens(), 34);
+        assert_eq!(
+            session.history().await.unwrap(),
+            vec![
+                Message::Compaction {
+                    summary: "the summary".into(),
+                },
+                user(&"c".repeat(40)),
+            ]
+        );
+        assert_eq!(f.row_count(session.id()).await, 8);
+        assert_eq!(session.tokens(), 13);
         assert_eq!(
             f.store.load(session.id()).await.unwrap().tokens(),
             session.tokens()
@@ -791,7 +731,7 @@ mod tests {
 
     #[tokio::test]
     async fn compaction_request_extends_turn_request() {
-        let f = fixture(15).await;
+        let f = fixture().await;
         let mut session = f.session().await;
         append_all(&mut session, &compactable()).await;
         let mock = MockLlm::start(vec![
@@ -830,12 +770,24 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn compact_without_old_messages_is_noop() {
-        let f = fixture(1_000).await;
+    async fn compact_mid_turn_asks_user_message_again() {
+        let f = fixture().await;
         let mut session = f.session().await;
-        let messages = compactable();
-        append_all(&mut session, &messages).await;
-        let mock = MockLlm::start(vec![]).await;
+        append_all(
+            &mut session,
+            &[
+                user("a"),
+                Message::Assistant {
+                    text: String::new(),
+                    tool_calls: vec![call("c1"), call("c2")],
+                    usage: None,
+                },
+                tool_result("c1", "one"),
+                tool_result("c2", "two"),
+            ],
+        )
+        .await;
+        let mock = MockLlm::start(vec![MockReply::Text("mid".into())]).await;
         let llm = LlmClient::new(&mock.settings()).unwrap();
 
         session
@@ -843,15 +795,52 @@ mod tests {
             .await
             .unwrap();
 
-        assert!(mock.requests().is_empty());
-        assert_eq!(session.history().await.unwrap(), messages);
+        assert_eq!(
+            session.history().await.unwrap(),
+            vec![
+                Message::Compaction {
+                    summary: "mid".into(),
+                },
+                user("a"),
+            ]
+        );
         assert_eq!(f.row_count(session.id()).await, 6);
-        assert_eq!(session.tokens(), 161);
+    }
+
+    #[tokio::test]
+    async fn compact_without_anything_to_shrink_is_noop() {
+        let f = fixture().await;
+        let compaction = Message::Compaction {
+            summary: "earlier".into(),
+        };
+        let cases = [
+            vec![user("only")],
+            vec![compaction.clone(), user("again")],
+            vec![compaction, assistant("reply", None)],
+            vec![],
+        ];
+        let mock = MockLlm::start(vec![]).await;
+        let llm = LlmClient::new(&mock.settings()).unwrap();
+        for messages in cases {
+            let mut session = f.session().await;
+            append_all(&mut session, &messages).await;
+            let tokens = session.tokens();
+
+            session
+                .compact(&llm, &f.prompts(), "sys", &[], CancellationToken::new())
+                .await
+                .unwrap();
+
+            assert_eq!(session.history().await.unwrap(), messages);
+            assert_eq!(f.row_count(session.id()).await, messages.len() as i64);
+            assert_eq!(session.tokens(), tokens);
+        }
+        assert!(mock.requests().is_empty());
     }
 
     #[tokio::test]
     async fn compact_llm_error_leaves_history_unchanged() {
-        let f = fixture(15).await;
+        let f = fixture().await;
         let mut session = f.session().await;
         let messages = compactable();
         append_all(&mut session, &messages).await;
@@ -871,7 +860,7 @@ mod tests {
 
     #[tokio::test]
     async fn compact_empty_summary_is_error() {
-        let f = fixture(15).await;
+        let f = fixture().await;
         let mut session = f.session().await;
         let messages = compactable();
         append_all(&mut session, &messages).await;
@@ -892,11 +881,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn history_after_compaction_keeps_tail_and_new_messages() {
-        let f = fixture(15).await;
+    async fn history_after_compaction_keeps_new_messages() {
+        let f = fixture().await;
         let mut session = f.session().await;
-        let messages = compactable();
-        append_all(&mut session, &messages).await;
+        append_all(&mut session, &compactable()).await;
         let mock = MockLlm::start(vec![MockReply::Text("the summary".into())]).await;
         let llm = LlmClient::new(&mock.settings()).unwrap();
 
@@ -906,24 +894,34 @@ mod tests {
             .unwrap();
         append_all(&mut session, &[user("next"), assistant("reply", None)]).await;
 
-        let mut expected = vec![Message::Compaction {
-            summary: "the summary".into(),
-        }];
-        expected.extend_from_slice(&messages[3..]);
-        expected.extend([user("next"), assistant("reply", None)]);
-        assert_eq!(session.history().await.unwrap(), expected);
-        assert_eq!(f.row_count(session.id()).await, 9);
+        assert_eq!(
+            session.history().await.unwrap(),
+            vec![
+                Message::Compaction {
+                    summary: "the summary".into(),
+                },
+                user(&"c".repeat(40)),
+                user("next"),
+                assistant("reply", None),
+            ]
+        );
+        assert_eq!(f.row_count(session.id()).await, 10);
     }
 
     #[tokio::test]
-    async fn consecutive_compactions_reuse_kept_rows() {
-        let f = fixture(25).await;
+    async fn consecutive_compactions_start_from_last_summary() {
+        let f = fixture().await;
         let mut session = f.session().await;
-        let messages: Vec<Message> = ["a", "b", "c", "d", "e", "f"]
-            .iter()
-            .map(|c| user(&c.repeat(40)))
-            .collect();
-        append_all(&mut session, &messages).await;
+        append_all(
+            &mut session,
+            &[
+                user(&"a".repeat(40)),
+                assistant(&"b".repeat(40), None),
+                user(&"c".repeat(40)),
+                assistant(&"d".repeat(40), None),
+            ],
+        )
+        .await;
         let mock = MockLlm::start(vec![
             MockReply::Text("first".into()),
             MockReply::Text("second".into()),
@@ -935,27 +933,39 @@ mod tests {
             .compact(&llm, &f.prompts(), "sys", &[], CancellationToken::new())
             .await
             .unwrap();
-        let mut expected = vec![Message::Compaction {
-            summary: "first".into(),
-        }];
-        expected.extend_from_slice(&messages[3..]);
-        assert_eq!(session.history().await.unwrap(), expected);
+        assert_eq!(
+            session.history().await.unwrap(),
+            vec![
+                Message::Compaction {
+                    summary: "first".into(),
+                },
+                user(&"c".repeat(40)),
+            ]
+        );
 
-        let extra = user(&"g".repeat(40));
-        session.append(extra.clone()).await.unwrap();
+        append_all(
+            &mut session,
+            &[
+                assistant(&"e".repeat(40), None),
+                user(&"g".repeat(40)),
+                assistant(&"h".repeat(40), None),
+            ],
+        )
+        .await;
         session
             .compact(&llm, &f.prompts(), "sys", &[], CancellationToken::new())
             .await
             .unwrap();
 
-        let mut expected = vec![Message::Compaction {
-            summary: "second".into(),
-        }];
-        expected.extend_from_slice(&messages[4..]);
-        expected.push(extra.clone());
+        let mut expected = vec![
+            Message::Compaction {
+                summary: "second".into(),
+            },
+            user(&"g".repeat(40)),
+        ];
         assert_eq!(session.history().await.unwrap(), expected);
-        assert_eq!(f.row_count(session.id()).await, 9);
-        assert_eq!(session.tokens(), 32);
+        assert_eq!(f.row_count(session.id()).await, 11);
+        assert_eq!(session.tokens(), 12);
         assert_eq!(
             f.store.load(session.id()).await.unwrap().tokens(),
             session.tokens()
@@ -966,8 +976,10 @@ mod tests {
         let sent = requests[1]["messages"].as_array().unwrap();
         assert_eq!(sent.len(), 7);
         assert!(sent[1]["content"].as_str().unwrap().ends_with("first"));
-        assert_eq!(sent[2]["content"], "d".repeat(40));
-        assert_eq!(sent[5]["content"], "g".repeat(40));
+        assert_eq!(sent[2]["content"], "c".repeat(40));
+        assert_eq!(sent[3]["content"], "e".repeat(40));
+        assert_eq!(sent[4]["content"], "g".repeat(40));
+        assert_eq!(sent[5]["content"], "h".repeat(40));
         assert_eq!(sent[6]["content"], "summarize");
 
         session.append(user("last")).await.unwrap();
@@ -976,43 +988,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn compact_with_empty_tail_keeps_only_summary() {
-        let f = fixture(0).await;
-        let mut session = f.session().await;
-        append_all(&mut session, &compactable()).await;
-        let mock = MockLlm::start(vec![MockReply::Text("all".into())]).await;
-        let llm = LlmClient::new(&mock.settings()).unwrap();
-
-        session
-            .compact(&llm, &f.prompts(), "sys", &[], CancellationToken::new())
-            .await
-            .unwrap();
-
-        let compaction = Message::Compaction {
-            summary: "all".into(),
-        };
-        assert_eq!(session.history().await.unwrap(), vec![compaction.clone()]);
-        assert_eq!(f.row_count(session.id()).await, 7);
-        let (row, keep_from): (i64, i64) = sqlx::query_as(
-            "SELECT id, keep_from FROM messages WHERE session_id = ? AND kind = 'compaction'",
-        )
-        .bind(session.id().to_string())
-        .fetch_one(&f.store.reader)
-        .await
-        .unwrap();
-        assert_eq!(keep_from, row);
-        assert_eq!(session.tokens(), 1);
-
-        session.append(user("after")).await.unwrap();
-        assert_eq!(
-            session.history().await.unwrap(),
-            vec![compaction, user("after")]
-        );
-    }
-
-    #[tokio::test]
     async fn load_after_compaction_recomputes_tokens() {
-        let f = fixture(15).await;
+        let f = fixture().await;
         let mut session = f.session().await;
         append_all(&mut session, &compactable()).await;
         let mock = MockLlm::start(vec![MockReply::Text("the summary".into())]).await;
@@ -1034,7 +1011,7 @@ mod tests {
 
     #[tokio::test]
     async fn concurrent_appends_from_two_tasks_succeed() {
-        let f = fixture(10).await;
+        let f = fixture().await;
         let sessions = [f.session().await, f.session().await];
         let handles = sessions.map(|mut session| {
             tokio::spawn(async move {

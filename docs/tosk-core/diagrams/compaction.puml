@@ -17,7 +17,6 @@ agent ->> runtime : event(compaction started)
 runtime ->> API : event(compaction started)
 
 agent -> session ++ : compact(llm, prompts, system prompt,\ntool specs, cancel token)
-session -> session : choose tail by tokens
 session -> prompts ++ : get compaction prompt
 return prompt
 session -> llm ++ : chat request(system prompt, tool specs,\nfull history + compaction prompt)
@@ -29,7 +28,7 @@ break summary failed
   agent ->> runtime : event(turn failed / turn cancelled)
   runtime ->> API : event(turn failed / turn cancelled)
 end
-session -> session : append(compaction message,\nkeep_from = first tail message)
+session -> session : append(compaction message,\nlast user message again)
 return ok
 
 agent ->> runtime : event(compaction finished)

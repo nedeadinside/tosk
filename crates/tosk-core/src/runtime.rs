@@ -511,7 +511,6 @@ mod tests {
                 db_path: dir.path().join("tosk.db"),
                 busy_timeout: Duration::from_secs(5),
                 compaction_threshold: 0.5,
-                tail_tokens: 10,
             },
             agent: AgentSettings { max_steps: 10 },
             tools: ToolsSettings {

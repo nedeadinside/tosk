@@ -30,7 +30,6 @@ class SessionSettings <<struct, Deserialize, Default>> {
   +db_path: PathBuf
   +busy_timeout: Duration
   +compaction_threshold: f32
-  +tail_tokens: u32
 }
 
 class AgentSettings <<struct, Deserialize, Default>> {

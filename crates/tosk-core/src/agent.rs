@@ -387,7 +387,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let workspace = dir.path().join("ws");
         std::fs::create_dir(&workspace).unwrap();
-        let store = open_store(dir.path(), 10).await;
+        let store = open_store(dir.path()).await;
         Harness {
             dir,
             store,
@@ -815,11 +815,6 @@ mod tests {
                 Message::Compaction {
                     summary: "short".into()
                 },
-                Message::Assistant {
-                    text: "b".repeat(40),
-                    tool_calls: vec![],
-                    usage: None,
-                },
                 user("hi"),
                 Message::Assistant {
                     text: "answer".into(),
@@ -828,7 +823,15 @@ mod tests {
                 },
             ]
         );
-        assert_eq!(mock.requests().len(), 2);
+        let requests = mock.requests();
+        assert_eq!(requests.len(), 2);
+        let sent = requests[1]["messages"].as_array().unwrap();
+        assert_eq!(sent.len(), 3);
+        assert_eq!(sent[0]["role"], "system");
+        assert_eq!(sent[1]["role"], "user");
+        assert!(sent[1]["content"].as_str().unwrap().ends_with("short"));
+        assert_eq!(sent[2]["role"], "user");
+        assert_eq!(sent[2]["content"], "hi");
     }
 
     #[tokio::test]

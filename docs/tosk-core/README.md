@@ -60,11 +60,11 @@ Session states inside `runtime`:
 
 ![compaction](./diagrams/compaction.png)
 
-- The tail is chosen by token count. `llm` summarizes the whole history, tail included.
 - The compaction request is the normal turn request (same system prompt, tool specs and history) plus the compaction prompt as a last user message, so the provider can reuse its prompt cache.
+- After compaction history is the summary followed by the last user message asked again. New messages follow them.
+- Compaction does nothing if history has only the last user message (after an optional summary) or no user message at all.
 - Token count of a session is the last `usage` reported by `llm` plus a rough estimate (chars / 4) for messages after it. It is recalculated on `load` and after compaction.
 - Old messages stay in the database, but history is read starting from the last compaction.
-- The tail is not copied. The compaction row stores `keep_from`, the id of the first tail message, and history is the summary followed by every message from `keep_from` on.
 
 ## Classes
 

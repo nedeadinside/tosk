@@ -23,7 +23,6 @@ class Session <<struct>> {
   +tokens(&self) -> u32
   +async append(&mut self, msg: Message) -> Result<(), SessionError>
   +async history(&self) -> Result<Vec<Message>, SessionError>
-  -async history_rows(&self) -> Result<Vec<(i64, Message)>, SessionError>
   +over_limit(&self, context_window: u32) -> bool
   +async compact(&mut self, llm: &LlmClient, prompts: &Prompts, system: &str, tools: &[ToolSpec], cancel: CancellationToken) -> Result<(), SessionError>
   -{static} estimate_tokens(msg: &Message) -> u32

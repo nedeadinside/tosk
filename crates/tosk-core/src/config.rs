@@ -47,7 +47,6 @@ pub struct SessionSettings {
     #[serde(rename = "busy_timeout_ms", deserialize_with = "millis")]
     pub busy_timeout: Duration,
     pub compaction_threshold: f32,
-    pub tail_tokens: u32,
 }
 
 #[derive(Debug, Clone, Copy, Deserialize)]
@@ -79,7 +78,7 @@ enum Kind {
     Num,
 }
 
-const ENV: [(&str, &str, &str, Kind); 13] = [
+const ENV: [(&str, &str, &str, Kind); 12] = [
     ("LLM_ENDPOINT", "llm", "endpoint", Kind::Str),
     ("LLM_API_KEY", "llm", "api_key", Kind::Str),
     ("LLM_MODEL", "llm", "model", Kind::Str),
@@ -100,7 +99,6 @@ const ENV: [(&str, &str, &str, Kind); 13] = [
         "compaction_threshold",
         Kind::Num,
     ),
-    ("TOSK_TAIL_TOKENS", "session", "tail_tokens", Kind::Num),
     ("TOSK_MAX_STEPS", "agent", "max_steps", Kind::Num),
     (
         "TOSK_COMMAND_TIMEOUT_SECS",
@@ -138,7 +136,6 @@ impl Default for SessionSettings {
             db_path: "tosk.db".into(),
             busy_timeout: Duration::from_secs(5),
             compaction_threshold: 0.8,
-            tail_tokens: 8_000,
         }
     }
 }
@@ -310,7 +307,6 @@ dir = "/file/prompts"
 db_path = "/file/db.sqlite"
 busy_timeout_ms = 250
 compaction_threshold = 0.6
-tail_tokens = 300
 
 [agent]
 max_steps = 4
@@ -332,7 +328,6 @@ command_timeout_secs = 9
         assert_eq!(s.session.db_path, PathBuf::from("tosk.db"));
         assert_eq!(s.session.busy_timeout, Duration::from_secs(5));
         assert_eq!(s.session.compaction_threshold, 0.8);
-        assert_eq!(s.session.tail_tokens, 8_000);
         assert_eq!(s.agent.max_steps, 50);
         assert_eq!(s.tools.command_timeout, Duration::from_secs(120));
     }
@@ -348,7 +343,6 @@ command_timeout_secs = 9
             ("TOSK_DB_PATH", "/db.sqlite"),
             ("TOSK_BUSY_TIMEOUT_MS", "100"),
             ("TOSK_COMPACTION_THRESHOLD", "0.5"),
-            ("TOSK_TAIL_TOKENS", "200"),
             ("TOSK_MAX_STEPS", "3"),
             ("TOSK_COMMAND_TIMEOUT_SECS", "7"),
         ]);
@@ -360,7 +354,6 @@ command_timeout_secs = 9
         assert_eq!(s.session.db_path, PathBuf::from("/db.sqlite"));
         assert_eq!(s.session.busy_timeout, Duration::from_millis(100));
         assert_eq!(s.session.compaction_threshold, 0.5);
-        assert_eq!(s.session.tail_tokens, 200);
         assert_eq!(s.agent.max_steps, 3);
         assert_eq!(s.tools.command_timeout, Duration::from_secs(7));
     }
@@ -378,7 +371,6 @@ command_timeout_secs = 9
         assert_eq!(s.session.db_path, PathBuf::from("/file/db.sqlite"));
         assert_eq!(s.session.busy_timeout, Duration::from_millis(250));
         assert_eq!(s.session.compaction_threshold, 0.6);
-        assert_eq!(s.session.tail_tokens, 300);
         assert_eq!(s.agent.max_steps, 4);
         assert_eq!(s.tools.command_timeout, Duration::from_secs(9));
     }
@@ -393,15 +385,14 @@ command_timeout_secs = 9
         assert_eq!(s.llm.model, "env-model");
         assert_eq!(s.agent.max_steps, 8);
         assert_eq!(s.llm.endpoint, "http://file/v1/");
-        assert_eq!(s.session.tail_tokens, 300);
+        assert_eq!(s.session.compaction_threshold, 0.6);
     }
 
     #[test]
     fn partial_section_keeps_other_defaults() {
-        let toml =
-            "[llm]\nendpoint = \"e\"\napi_key = \"k\"\nmodel = \"m\"\n[session]\ntail_tokens = 5\n";
+        let toml = "[llm]\nendpoint = \"e\"\napi_key = \"k\"\nmodel = \"m\"\n[session]\ncompaction_threshold = 0.3\n";
         let s = Settings::from_sources(toml, lookup(&[])).unwrap();
-        assert_eq!(s.session.tail_tokens, 5);
+        assert_eq!(s.session.compaction_threshold, 0.3);
         assert_eq!(s.session.db_path, PathBuf::from("tosk.db"));
         assert_eq!(s.session.busy_timeout, Duration::from_secs(5));
     }

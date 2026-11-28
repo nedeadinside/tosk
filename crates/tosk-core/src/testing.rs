@@ -94,14 +94,12 @@ pub(crate) fn write_prompts(dir: &Path) -> Prompts {
 /// Opens a session store with its database in a directory.
 ///
 /// - `dir`: directory for the `tosk.db` file.
-/// - `tail_tokens`: tokens kept verbatim by compaction.
 /// - returns: shared `SessionStore`.
-pub(crate) async fn open_store(dir: &Path, tail_tokens: u32) -> Arc<SessionStore> {
+pub(crate) async fn open_store(dir: &Path) -> Arc<SessionStore> {
     let settings = SessionSettings {
         db_path: dir.join("tosk.db"),
         busy_timeout: Duration::from_secs(5),
         compaction_threshold: 0.5,
-        tail_tokens,
     };
     Arc::new(SessionStore::open(&settings).await.unwrap())
 }
