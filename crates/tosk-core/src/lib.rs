@@ -1,6 +1,7 @@
 pub mod agent;
 pub mod config;
 pub mod llm;
+pub mod memory;
 pub mod prompts;
 pub mod runtime;
 pub mod session;

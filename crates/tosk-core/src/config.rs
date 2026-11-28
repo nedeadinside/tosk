@@ -75,6 +75,12 @@ pub struct ToolsSettings {
     pub command_timeout: Duration,
 }
 
+#[derive(Debug, Clone)]
+pub struct Dirs {
+    pub tosk_home: PathBuf,
+    pub user_home: Option<PathBuf>,
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum ConfigError {
     #[error("config io: {0}")]

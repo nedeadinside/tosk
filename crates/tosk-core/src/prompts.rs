@@ -104,7 +104,7 @@ fn read_override(path: Option<&Path>, builtin: &str) -> Result<String, PromptErr
 ///
 /// - `workspace`: session workspace path.
 /// - returns: project root, or the workspace itself without one.
-fn project_root(workspace: &Path) -> PathBuf {
+pub(crate) fn project_root(workspace: &Path) -> PathBuf {
     workspace
         .ancestors()
         .find(|dir| dir.join(".git").exists())
