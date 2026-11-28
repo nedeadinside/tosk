@@ -1,0 +1,21 @@
+@startuml crates
+!theme plain
+skinparam shadowing false
+skinparam componentStyle uml2
+
+title Crates
+
+component tosk
+component toskd
+component "tosk-protocol" as protocol
+component "tosk-core" as core
+
+interface "JSON-RPC" as IRpc
+
+IRpc -right- toskd
+tosk -right-( IRpc : Unix socket
+
+tosk ..> protocol : <<use>>\nrequest/event types
+toskd ..> protocol : <<use>>\nrequest/event types
+toskd ..> core : <<use>>\nagent loop, sessions
+@enduml
