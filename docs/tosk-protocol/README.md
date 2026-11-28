@@ -1,6 +1,6 @@
 # tosk-protocol
 
-JSON-RPC 2.0 types shared by `toskd` and `tosk`. The crate does no IO and does not depend on `tosk-core`: it has its own copies of the core types, so `tosk` does not pull in `sqlx` and `genai`.
+JSON-RPC 2.0 types shared by `toskd` and `tosk`. The crate does no IO besides reading `TOSK_HOME` and does not depend on `tosk-core`: it has its own copies of the core types, so `tosk` does not pull in `sqlx` and `genai`.
 
 - The copies produce the same JSON as the `tosk-core` types.
 - `toskd` converts core types into protocol types with plain functions. The orphan rule forbids `impl From` there, because both types are foreign to `toskd`.
@@ -8,7 +8,7 @@ JSON-RPC 2.0 types shared by `toskd` and `tosk`. The crate does no IO and does n
 
 ## Transport
 
-- Unix socket. Its path and the daemon lifecycle are described in the `toskd` docs.
+- Unix socket `toskd.sock` in `TOSK_HOME` (see Paths). The daemon lifecycle is described in the `toskd` docs.
 - One message per line: a JSON object followed by `\n`. `serde_json` escapes line breaks inside strings, so a message never spans lines.
 - The client sends only requests. The server sends responses and notifications.
 - `id` is an unsigned integer picked by the client. Batches (JSON arrays) are not supported and get `InvalidRequest`.
@@ -22,7 +22,7 @@ JSON-RPC 2.0 types shared by `toskd` and `tosk`. The crate does no IO and does n
 | `session/open` | `{session_id}` | `null` | `NotFound`, `Busy`, `ShuttingDown` |
 | `session/send` | `{session_id, text}` | `null` | `NotOpen`, `Busy`, `ShuttingDown` |
 | `session/cancel` | `{session_id}` | `null` | `NotOpen` |
-| `session/close` | `{session_id}` | `null` | `NotOpen`, `Busy` |
+| `session/close` | `{session_id}` | `null` | `NotOpen` |
 | `session/list` | omitted | `[SessionInfo]` | |
 | `session/history` | `{session_id}` | `[Message]` | `NotFound` |
 
@@ -31,6 +31,8 @@ Any method can also return `Internal`.
 - `workspace` must be an absolute path. A relative path gets `InvalidParams`, because the daemon runs in a different directory than the client.
 - `session/send` returns as soon as the turn has started. The turn result comes in the event stream.
 - `session/cancel` on a session with no running turn does nothing and returns `null`.
+- `session/open` returns `Busy` while the session is loading or being closed. The client can retry.
+- `session/close` responds right away and does not wait until the session is actually closed.
 - `session/history` returns every stored message, including those before compactions. After a compaction the last user message appears twice: once before `compaction` and once right after it. The client hides the repeat that follows a `compaction` message.
 
 ## Subscriptions
@@ -62,6 +64,14 @@ The server sends every event as a `session/event` notification. Its `params` is 
 
 - Events of one session arrive in the order `tosk-core` produced them.
 - Every turn ends with exactly one `turn_*` event.
+
+## Paths
+
+![paths](./classes/paths.png)
+
+- `home()` returns `TOSK_HOME` if it is set and not empty, otherwise `~/.tosk`, or `None` if the home directory is unknown.
+- `SOCKET` (`toskd.sock`), `LOCK` (`toskd.lock`) and `LOG` (`toskd.log`) are file names inside it.
+- Both `tosk` and `toskd` use these, so they always agree on the socket path.
 
 ## Errors
 

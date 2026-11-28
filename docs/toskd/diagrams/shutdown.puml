@@ -1,0 +1,28 @@
+@startuml shutdown
+!theme plain
+skinparam shadowing false
+hide footbox
+
+title toskd: shutdown
+
+participant main
+participant hub
+participant connection
+participant "tosk-core" as core
+
+alt SIGINT / SIGTERM
+  main -> main : signal received
+else no connections for 60 s
+  hub -> main : cancel stop token
+end
+
+main -> main : drop listener,\nremove toskd.sock
+main -> core ++ : shutdown()
+core ->> hub : TurnCancelled for running turns
+hub ->> connection : session/event lines
+core --> main -- : done
+main -> main : cancel root token
+connection -> connection : write queued lines,\nclose socket
+hub -> hub : exit
+main -> main : release toskd.lock, exit 0
+@enduml

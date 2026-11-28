@@ -1,0 +1,98 @@
+@startuml toskd
+!include style.iuml
+
+title toskd
+
+class Home <<struct>> {
+  +dir: PathBuf
+  +socket: PathBuf
+  -lock: File
+  +{static} prepare() -> Result<Home, HomeError>
+}
+
+enum HomeError <<thiserror>> {
+  NoHome
+  AlreadyRunning
+  {field} Io(io::Error)
+}
+
+class Hub <<struct>> {
+  -runtime: Runtime
+  -peers: HashMap<ConnectionId, Peer>
+  -sessions: HashMap<SessionId, Subscribers>
+  {field} -closing: JoinSet<SessionId>
+  -commands: mpsc::UnboundedReceiver<HubCommand>
+  -events: mpsc::Receiver<Event>
+  -stop: CancellationToken
+  -root: CancellationToken
+  +{static} spawn(runtime: Runtime, events: mpsc::Receiver<Event>, stop: CancellationToken, root: CancellationToken) -> (mpsc::UnboundedSender<HubCommand>, JoinHandle<()>)
+  -async run(self)
+}
+
+class Peer <<struct>> {
+  +outbound: mpsc::Sender<String>
+  +cancel: CancellationToken
+}
+
+enum Subscribers {
+  {field} Open(HashSet<ConnectionId>)
+  Closing
+}
+
+enum HubCommand {
+  Register { id: ConnectionId, peer: Peer }
+  Unregister { id: ConnectionId }
+  {field} Subscribe { id: ConnectionId, session: SessionId, reply: oneshot::Sender<bool> }
+  Unsubscribe { id: ConnectionId, session: SessionId }
+}
+
+class Connection <<struct>> {
+  -id: ConnectionId
+  -runtime: Runtime
+  -hub: mpsc::UnboundedSender<HubCommand>
+  -outbound: mpsc::Sender<String>
+  -opened: HashSet<SessionId>
+  +{static} spawn(id: ConnectionId, stream: UnixStream, runtime: Runtime, hub: mpsc::UnboundedSender<HubCommand>, cancel: CancellationToken)
+  -async handle(&mut self, line: &str) -> Response
+  -async call(&mut self, request: ClientRequest) -> Result<serde_json::Value, RpcError>
+}
+
+class convert <<module>> {
+  +{static} session_id(id: core::SessionId) -> protocol::SessionId
+  +{static} core_session_id(id: protocol::SessionId) -> core::SessionId
+  +{static} session_info(info: core::SessionInfo) -> protocol::SessionInfo
+  +{static} message(message: core::Message) -> protocol::Message
+  +{static} event(event: core::Event) -> protocol::Event
+  +{static} error(error: RuntimeError) -> RpcError
+}
+
+class main <<module>> {
+  +main() -> ExitCode
+  -async run(home: Home) -> Result<(), Box<dyn Error>>
+}
+
+class Runtime <<tosk-core>>
+class Event <<tosk-core>>
+class RuntimeError <<tosk-core>>
+class ClientRequest <<tosk-protocol>>
+class Response <<tosk-protocol>>
+class RpcError <<tosk-protocol>>
+
+main ..> Home
+main ..> Hub : spawn
+main ..> Connection : spawn per client
+Home ..> HomeError
+Hub *-- "0..*" Peer
+Hub *-- "0..*" Subscribers
+Hub ..> HubCommand : receives
+Hub o-- Runtime
+Hub ..> Event
+Connection ..> HubCommand : sends
+Connection o-- Runtime
+Connection ..> ClientRequest
+Connection ..> Response
+Connection ..> convert
+Hub ..> convert
+convert ..> RuntimeError
+convert ..> RpcError
+@enduml

@@ -1,0 +1,12 @@
+@startuml paths
+!include style.iuml
+
+title tosk-protocol::paths
+
+class paths <<module>> {
+  +{static} SOCKET: &str = "toskd.sock"
+  +{static} LOCK: &str = "toskd.lock"
+  +{static} LOG: &str = "toskd.log"
+  +{static} home() -> Option<PathBuf>
+}
+@enduml
