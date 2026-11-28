@@ -110,7 +110,7 @@ enum AppEvent {
   {field} Server(ServerMessage)
   Disconnected
   Connected
-  {field} ConnectFailed(String)
+  ConnectFailed
   Files { workspace: PathBuf, paths: Vec<String> }
   Tick
 }

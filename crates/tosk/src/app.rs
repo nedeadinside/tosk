@@ -154,7 +154,7 @@ impl App {
             }
             AppEvent::Disconnected => self.disconnect(now),
             AppEvent::Connected => self.reconnected(),
-            AppEvent::Resize | AppEvent::ConnectFailed(_) => Vec::new(),
+            AppEvent::Resize | AppEvent::ConnectFailed => Vec::new(),
         }
     }
 
@@ -2090,7 +2090,7 @@ mod tests {
         let now = Instant::now();
         idle(&mut app, sid(1));
         app.update(AppEvent::Disconnected, now);
-        app.update(AppEvent::ConnectFailed("no".into()), now);
+        app.update(AppEvent::ConnectFailed, now);
         assert!(!app.connected());
         let fx = app.update(AppEvent::Connected, now);
         assert!(app.connected());

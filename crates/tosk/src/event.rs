@@ -12,7 +12,7 @@ pub enum AppEvent {
     Server(ServerMessage),
     Disconnected,
     Connected,
-    ConnectFailed(String),
+    ConnectFailed,
     Files {
         workspace: PathBuf,
         paths: Vec<String>,
