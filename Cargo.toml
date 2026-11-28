@@ -17,4 +17,5 @@ edition.workspace = true
 
 [dependencies]
 tosk-core.workspace = true
+tosk-protocol.workspace = true
 tokio = { version = "1.54", features = ["rt-multi-thread", "macros", "io-std", "io-util", "signal", "sync"] }

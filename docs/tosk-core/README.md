@@ -39,7 +39,9 @@ Session states inside `runtime`:
 
 ## Configuration
 
-`Settings::load` reads `config.toml` from the working directory. For `toskd` that is `TOSK_HOME`, for `tosk-dev` the directory it runs in. Examples: `config.example.toml` and `.env.example` in the repository root.
+`Settings::load` reads `config.toml` from the working directory. Both `toskd` and `tosk-dev` change into `TOSK_HOME` (default `~/.tosk`) before they start the runtime, so all settings, the API key, `AGENTS.md` and the database live there. Examples: `config.example.toml` and `.env.example` in the repository root.
+
+For development, point `TOSK_HOME` at a separate directory so test sessions don't mix with real ones: `TOSK_HOME=$PWD/.tosk-dev cargo run`. `.tosk-dev/` is ignored by git.
 
 - A missing `config.toml` is `ConfigError::Missing("config.toml")`. Unknown keys are rejected.
 - Environment variables don't override settings. The only value taken from the environment is the API key.

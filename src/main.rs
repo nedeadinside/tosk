@@ -1,6 +1,6 @@
 use std::error::Error;
 use std::io::Write;
-use std::path::PathBuf;
+use std::os::unix::fs::DirBuilderExt;
 use std::process::ExitCode;
 
 use tokio::io::{AsyncBufReadExt, BufReader};
@@ -24,11 +24,26 @@ async fn main() -> ExitCode {
     }
 }
 
+/// Creates `TOSK_HOME` and makes it the working directory, like `toskd` does.
+///
+/// - returns: unit or an error.
+fn enter_home() -> Result<(), Box<dyn Error>> {
+    let home = tosk_protocol::paths::home().ok_or("cannot find TOSK_HOME or the home directory")?;
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&home)?;
+    std::env::set_current_dir(&home)?;
+    Ok(())
+}
+
 /// Runs the interactive session.
 ///
 /// - returns: unit or an error.
 async fn run() -> Result<(), Box<dyn Error>> {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    let cwd = std::env::current_dir()?;
+    enter_home()?;
     let (tx, mut events) = mpsc::channel(256);
     let runtime = Runtime::start(tx).await?;
 
@@ -38,16 +53,13 @@ async fn run() -> Result<(), Box<dyn Error>> {
             _ => Err(USAGE.into()),
         },
         [workspace] if !workspace.starts_with('-') => runtime
-            .create(PathBuf::from(workspace))
+            .create(cwd.join(workspace))
             .await
             .map_err(|e| format!("{workspace}: {e}")),
-        [] => {
-            let cwd = std::env::current_dir()?;
-            runtime
-                .create(cwd.clone())
-                .await
-                .map_err(|e| format!("{}: {e}", cwd.display()))
-        }
+        [] => runtime
+            .create(cwd.clone())
+            .await
+            .map_err(|e| format!("{}: {e}", cwd.display())),
         _ => Err(USAGE.into()),
     };
     let id = match opened {

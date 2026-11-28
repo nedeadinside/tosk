@@ -1,7 +1,7 @@
 # Crates structure
 
 ```
-src/main.rs       bin - tosk-dev, interactive CLI straight over tosk-core
+src/main.rs       bin - tosk-dev, interactive CLI straight over tosk-core (runs in TOSK_HOME like toskd)
 crates/
   tosk-core/      lib - harness, see docs/tosk-core/
   toskd/          bin - daemon, JSON-RPC wrapper over tosk-core, see docs/toskd/
