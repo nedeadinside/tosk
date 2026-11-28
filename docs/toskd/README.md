@@ -32,7 +32,7 @@ One directory holds everything the daemon needs: `TOSK_HOME` if set, otherwise `
 | `toskd.log` | daemon output, appended by `tosk` when it starts the daemon |
 | `tosk.toml`, `.env`, `prompts/`, `tosk.db` | `tosk-core` config, prompts and database |
 
-- `toskd` creates the directory with mode `0700` and changes its working directory to it before `Runtime::start`. Relative paths in `tosk.toml` and `.env` therefore resolve against `TOSK_HOME`, and `tosk-core` stays unchanged.
+- `toskd` creates the directory with mode `0700`, takes the lock, and then changes its working directory to it, all before `Runtime::start`. Relative paths in `tosk.toml` and `.env` therefore resolve against `TOSK_HOME`, and `tosk-core` stays unchanged.
 - `tosk` also creates the directory (mode `0700`) before it opens `toskd.log`, so the first start on a clean machine works.
 - Environment variables still override the files. A daemon started by `tosk` inherits the environment of that `tosk` process.
 - `TOSK_HOME` has to be short enough for a socket path: at most 107 bytes with `/toskd.sock`.
@@ -93,7 +93,8 @@ Session states inside `hub`:
 - If `Runtime::open` fails, the connection unsubscribes and responds with the mapped error.
 - `session/close` removes the session from the connection's `opened` set, sends `Unsubscribe` and responds `null` at once. It does not wait for `Runtime::close`.
 - When a connection ends (EOF, read error, or killed by `hub`), it sends `Unregister`. `hub` removes that id from every session, whether or not it still knows the connection, so a `Subscribe` that was queued before the drop can't leave a stale subscriber.
-- `hub` serializes each `session/event` notification once and sends the same line to all subscribers.
+- `hub` serializes each `session/event` notification once and sends the same line to all subscribers. Queue lines carry no trailing newline; the writer adds `\n`.
+- When the idle timer fires, `hub` only cancels `stop`. It keeps running until `main` cancels `root`. The timer is armed at start and every time the last known connection leaves, and disarmed by `Register`.
 
 ## Requests
 

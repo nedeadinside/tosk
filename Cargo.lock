@@ -2447,6 +2447,15 @@ dependencies = [
 [[package]]
 name = "toskd"
 version = "0.1.0"
+dependencies = [
+ "serde_json",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "tokio-util",
+ "tosk-core",
+ "tosk-protocol",
+]
 
 [[package]]
 name = "tower"

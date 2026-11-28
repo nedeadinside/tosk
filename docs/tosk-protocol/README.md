@@ -11,6 +11,7 @@ JSON-RPC 2.0 types shared by `toskd` and `tosk`. The crate does no IO besides re
 - Unix socket `toskd.sock` in `TOSK_HOME` (see Paths). The daemon lifecycle is described in the `toskd` docs.
 - One message per line: a JSON object followed by `\n`. `serde_json` escapes line breaks inside strings, so a message never spans lines.
 - The client sends only requests. The server sends responses and notifications.
+- Empty and whitespace-only lines are ignored.
 - `id` is an unsigned integer picked by the client. Batches (JSON arrays) are not supported and get `InvalidRequest`.
 - The client matches responses to requests by `id`. Responses and notifications can arrive in any order. For example, the first `chunk` of a turn can come before the response to `session/send`.
 
@@ -46,7 +47,7 @@ Any method can also return `Internal`.
 - `session/list` and `session/history` work without a subscription.
 - Events are sent only to subscribers and are not replayed.
 - Events can arrive before the `session/open` response, and after the `session/close` response or a failed `session/open`. The client ignores events of sessions it has not opened or has already closed.
-- If the connection ends (EOF or read error), every subscription of that connection is gone. The client connects again, starting the daemon if needed (see `toskd` docs), calls `session/open` for its sessions and reloads `session/history`.
+- If the connection ends (EOF, `ECONNRESET` or another read error), every subscription of that connection is gone. The client connects again, starting the daemon if needed (see `toskd` docs), calls `session/open` for its sessions and reloads `session/history`.
 - If the agent of a session dies, subscribers get `turn_failed` and the session is gone from `tosk-core`. The next `session/send` returns `NotOpen`, and the client has to call `session/open` again.
 
 ## Drawing a session

@@ -19,13 +19,14 @@ tosk -> tosk : create TOSK_HOME (0700),\nopen toskd.log for append
 tosk -> toskd ** : spawn detached, keep Child,\nstdin null, stdout/stderr >> toskd.log,\nnew process group
 
 toskd -> home ++ : prepare()
-home -> home : create TOSK_HOME (0700),\nchdir into it
+home -> home : create TOSK_HOME (0700)
 home -> home : try_lock toskd.lock
 break lock held by another toskd
   home --> toskd : AlreadyRunning
   toskd -> toskd : exit 2
 end
 home -> home : remove stale toskd.sock
+home -> home : chdir into TOSK_HOME
 home --> toskd -- : Home
 
 toskd -> core ++ : Runtime::start(events)

@@ -2,3 +2,14 @@
 name = "toskd"
 version.workspace = true
 edition.workspace = true
+
+[dependencies]
+serde_json = "1"
+thiserror = "2"
+tokio = { version = "1.54", features = ["rt-multi-thread", "macros", "sync", "net", "io-util", "signal", "time", "fs"] }
+tokio-util = "0.7"
+tosk-core.workspace = true
+tosk-protocol.workspace = true
+
+[dev-dependencies]
+tempfile = "3"

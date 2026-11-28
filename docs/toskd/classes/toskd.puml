@@ -8,6 +8,7 @@ class Home <<struct>> {
   +socket: PathBuf
   -lock: File
   +{static} prepare() -> Result<Home, HomeError>
+  +{static} prepare_in(dir: PathBuf) -> Result<Home, HomeError>
 }
 
 enum HomeError <<thiserror>> {
@@ -25,7 +26,9 @@ class Hub <<struct>> {
   -events: mpsc::Receiver<Event>
   -stop: CancellationToken
   -root: CancellationToken
-  +{static} spawn(runtime: Runtime, events: mpsc::Receiver<Event>, stop: CancellationToken, root: CancellationToken) -> (mpsc::UnboundedSender<HubCommand>, JoinHandle<()>)
+  -idle: Duration
+  -deadline: Option<Instant>
+  +{static} spawn(runtime: Runtime, events: mpsc::Receiver<Event>, stop: CancellationToken, root: CancellationToken, idle: Duration) -> (mpsc::UnboundedSender<HubCommand>, JoinHandle<()>)
   -async run(self)
   -{static} async close_session(runtime: Runtime, id: SessionId) -> SessionId
 }
