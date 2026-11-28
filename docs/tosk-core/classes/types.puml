@@ -8,6 +8,12 @@ class SessionId <<struct, Copy, Eq, Hash>> {
   +{static} new() -> Self
 }
 
+class SessionInfo <<struct, serde>> {
+  +id: SessionId
+  +workspace: PathBuf
+  +created_at: i64
+}
+
 enum Message <<serde>> {
   User { text: String }
   Assistant { text: String, tool_calls: Vec<ToolCall>, usage: Option<Usage> }
@@ -62,6 +68,7 @@ enum EventKind {
   {field} TurnFailed(String)
 }
 
+SessionInfo *-- SessionId
 Message *-- ToolCall
 Message *-- ToolResult
 Message *-- Usage

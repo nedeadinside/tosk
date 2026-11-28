@@ -10,7 +10,7 @@ use tokio_util::sync::CancellationToken;
 use crate::config::SessionSettings;
 use crate::llm::{ChatChunk, ChatRequest, LlmClient, LlmError};
 use crate::prompts::{PromptError, Prompts};
-use crate::types::{Message, SessionId, ToolSpec};
+use crate::types::{Message, SessionId, SessionInfo, ToolSpec};
 
 const READER_CONNECTIONS: u32 = 4;
 
@@ -27,6 +27,10 @@ const SELECT_WORKSPACE: &str = "SELECT workspace FROM sessions WHERE id = ?";
 const INSERT_MESSAGE: &str = "INSERT INTO messages (session_id, kind, body) VALUES (?, ?, ?)";
 
 const SELECT_HISTORY: &str = "SELECT body FROM messages WHERE session_id = ? AND id >= (SELECT COALESCE(MAX(id), 0) FROM messages WHERE session_id = ? AND kind = 'compaction') ORDER BY id";
+
+const SELECT_MESSAGES: &str = "SELECT body FROM messages WHERE session_id = ? ORDER BY id";
+
+const SELECT_SESSIONS: &str = "SELECT s.id, s.workspace, s.created_at FROM sessions s LEFT JOIN (SELECT session_id, MAX(id) AS last_id FROM messages GROUP BY session_id) m ON m.session_id = s.id ORDER BY m.last_id IS NULL, m.last_id DESC, s.created_at DESC, s.id";
 
 #[derive(Debug)]
 pub struct SessionStore {
@@ -144,6 +148,45 @@ impl SessionStore {
         };
         session.tokens = Session::count_tokens(&session.history().await?);
         Ok(session)
+    }
+
+    /// Lists all sessions, most recently active first.
+    ///
+    /// - returns: `SessionInfo` list or `SessionError`.
+    pub async fn list(&self) -> Result<Vec<SessionInfo>, SessionError> {
+        let rows: Vec<(String, String, i64)> = sqlx::query_as(SELECT_SESSIONS)
+            .fetch_all(&self.reader)
+            .await?;
+        rows.into_iter()
+            .map(|(id, workspace, created_at)| {
+                let id = id
+                    .parse()
+                    .map_err(|e| SessionError::Db(sqlx::Error::Decode(Box::new(e))))?;
+                Ok(SessionInfo {
+                    id,
+                    workspace: PathBuf::from(workspace),
+                    created_at,
+                })
+            })
+            .collect()
+    }
+
+    /// Reads every stored message of a session.
+    ///
+    /// - `id`: session id.
+    /// - returns: messages in order or `SessionError`.
+    pub async fn messages(&self, id: SessionId) -> Result<Vec<Message>, SessionError> {
+        let id = id.to_string();
+        sqlx::query_scalar::<_, String>(SELECT_WORKSPACE)
+            .bind(&id)
+            .fetch_optional(&self.reader)
+            .await?
+            .ok_or(SessionError::NotFound)?;
+        let rows: Vec<String> = sqlx::query_scalar(SELECT_MESSAGES)
+            .bind(&id)
+            .fetch_all(&self.reader)
+            .await?;
+        rows.iter().map(|body| decode(body)).collect()
     }
 
     /// Closes the reader and writer pools.
@@ -1007,6 +1050,88 @@ mod tests {
             loaded.history().await.unwrap(),
             session.history().await.unwrap()
         );
+    }
+
+    #[tokio::test]
+    async fn list_empty_store_is_empty() {
+        let f = fixture().await;
+        assert!(f.store.list().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn list_orders_by_last_message() {
+        let f = fixture().await;
+        let mut a = f.session().await;
+        let mut b = f.session().await;
+        let mut c = f.session().await;
+        let d = f.session().await;
+        a.append(user("a1")).await.unwrap();
+        b.append(user("b1")).await.unwrap();
+        c.append(user("c1")).await.unwrap();
+        a.append(user("a2")).await.unwrap();
+
+        let ids: Vec<SessionId> = f.store.list().await.unwrap().iter().map(|s| s.id).collect();
+        assert_eq!(ids, vec![a.id(), c.id(), b.id(), d.id()]);
+    }
+
+    #[tokio::test]
+    async fn list_returns_ids_and_canonical_workspace() {
+        let f = fixture().await;
+        let raw = f.workspace.join("..").join("ws");
+        let session = f.store.create(SessionId::new(), raw).await.unwrap();
+
+        let list = f.store.list().await.unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].id, session.id());
+        assert_eq!(
+            list[0].workspace,
+            std::fs::canonicalize(&f.workspace).unwrap()
+        );
+        assert!(list[0].created_at > 0);
+    }
+
+    #[tokio::test]
+    async fn messages_include_rows_before_and_after_compaction() {
+        let f = fixture().await;
+        let mut session = f.session().await;
+        let mut expected = compactable();
+        append_all(&mut session, &expected).await;
+        let mock = MockLlm::start(vec![MockReply::Text("the summary".into())]).await;
+        let llm = LlmClient::new(&mock.settings()).unwrap();
+
+        session
+            .compact(&llm, &f.prompts(), "sys", &[], CancellationToken::new())
+            .await
+            .unwrap();
+        session.append(assistant("after", None)).await.unwrap();
+
+        let compaction = Message::Compaction {
+            summary: "the summary".into(),
+        };
+        expected.extend([
+            compaction.clone(),
+            user(&"c".repeat(40)),
+            assistant("after", None),
+        ]);
+        assert_eq!(f.store.messages(session.id()).await.unwrap(), expected);
+        assert_eq!(
+            session.history().await.unwrap(),
+            vec![compaction, user(&"c".repeat(40)), assistant("after", None)]
+        );
+    }
+
+    #[tokio::test]
+    async fn messages_of_unknown_session_is_not_found() {
+        let f = fixture().await;
+        let err = f.store.messages(SessionId::new()).await.unwrap_err();
+        assert!(matches!(err, SessionError::NotFound));
+    }
+
+    #[tokio::test]
+    async fn messages_of_empty_session_is_empty() {
+        let f = fixture().await;
+        let session = f.session().await;
+        assert!(f.store.messages(session.id()).await.unwrap().is_empty());
     }
 
     #[tokio::test]

@@ -5,6 +5,7 @@ title tosk-core::runtime
 
 class Runtime <<struct, Clone>> {
   -control: mpsc::Sender<Command>
+  -store: Arc<SessionStore>
   +{static} async start(events: mpsc::Sender<Event>) -> Result<Runtime, RuntimeError>
   +{static} async start_with(settings: Settings, events: mpsc::Sender<Event>) -> Result<Runtime, RuntimeError>
   +async create(&self, workspace: PathBuf) -> Result<SessionId, RuntimeError>
@@ -12,6 +13,8 @@ class Runtime <<struct, Clone>> {
   +async send(&self, id: SessionId, text: String) -> Result<(), RuntimeError>
   +async cancel(&self, id: SessionId) -> Result<(), RuntimeError>
   +async close(&self, id: SessionId) -> Result<(), RuntimeError>
+  +async list(&self) -> Result<Vec<SessionInfo>, RuntimeError>
+  +async history(&self, id: SessionId) -> Result<Vec<Message>, RuntimeError>
   +async shutdown(&self)
 }
 
@@ -64,6 +67,8 @@ class AgentDeps <<agent>>
 class AgentHandle <<agent>>
 class SessionId <<types>>
 class Event <<types>>
+class SessionInfo <<types>>
+class Message <<types>>
 
 Runtime ..> Command : sends
 Runtime ..> Settings : start loads
@@ -74,6 +79,9 @@ RuntimeActor *-- "0..*" SessionState
 RuntimeActor ..> Event
 SessionState *-- AgentHandle
 Command ..> Session
+Runtime o-- SessionStore : reads
+Runtime ..> SessionInfo
+Runtime ..> Message
 Runtime ..> SessionId
 Runtime ..> RuntimeError
 @enduml
