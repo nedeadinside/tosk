@@ -103,6 +103,15 @@ pub enum EventKind {
     TurnFinished,
     TurnCancelled,
     TurnFailed { error: String },
+    Rewound,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RewindMode {
+    All,
+    Conversation,
+    Files,
 }
 
 #[cfg(test)]
@@ -292,6 +301,15 @@ mod tests {
         );
         check(EventKind::TurnFinished, json!({"type": "turn_finished"}));
         check(EventKind::TurnCancelled, json!({"type": "turn_cancelled"}));
+        check(EventKind::Rewound, json!({"type": "rewound"}));
+    }
+
+    #[test]
+    fn rewind_mode_values_are_snake_case() {
+        check(RewindMode::All, json!("all"));
+        check(RewindMode::Conversation, json!("conversation"));
+        check(RewindMode::Files, json!("files"));
+        assert!(serde_json::from_value::<RewindMode>(json!("everything")).is_err());
     }
 
     #[test]

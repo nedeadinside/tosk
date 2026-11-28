@@ -36,7 +36,11 @@ runtime -> runtime : spawn agent.run() into JoinSet,\nstate = Idle
 runtime --> API -- : session_id
 
 loop 0..*
-  ref over API, runtime, agent, session : agent turn
+  alt send
+    ref over API, runtime, agent, session : agent turn
+  else rewind
+    ref over API, runtime, agent, session : rewind
+  end
 end
 
 API -> runtime ++ : close(session_id)

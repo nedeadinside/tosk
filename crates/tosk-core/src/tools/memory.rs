@@ -169,6 +169,7 @@ mod tests {
         let ctx = ToolContext {
             workspace: ws.path().to_path_buf(),
             cancel: CancellationToken::new(),
+            backups: None,
         };
         Fixture {
             tool: MemoryTool::new(dirs.clone()),

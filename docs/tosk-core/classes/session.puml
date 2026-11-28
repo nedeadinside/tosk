@@ -23,8 +23,11 @@ class Session <<struct>> {
   +id(&self) -> SessionId
   +workspace(&self) -> &Path
   +tokens(&self) -> u32
-  +async append(&mut self, msg: Message) -> Result<(), SessionError>
+  +async append(&mut self, msg: Message) -> Result<i64, SessionError>
   +async history(&self) -> Result<Vec<Message>, SessionError>
+  +backups(&self, message: i64) -> Backups
+  +async rewind(&mut self, index: usize, mode: RewindMode) -> Result<Rewound, SessionError>
+  -async target(&self, index: usize) -> Result<(i64, String), SessionError>
   +over_limit(&self, context_window: u32) -> bool
   +async compact(&mut self, llm: &LlmClient, prompts: &Prompts, system: &str, tools: &[ToolSpec], cancel: CancellationToken) -> Result<(), SessionError>
   -{static} count_tokens(history: &[Message]) -> u32
@@ -32,8 +35,15 @@ class Session <<struct>> {
   -{static} estimate_tokens(msg: &Message) -> u32
 }
 
+class Backups <<struct, Clone>> {
+  -store: Arc<SessionStore>
+  -session: SessionId
+  -message: i64
+  +async save(&self, path: &Path) -> Result<(), SessionError>
+}
+
 class "session (module)" as module <<functions>> {
-  {static} SCHEMA_VERSION: i64 = 1
+  {static} SCHEMA_VERSION: i64 = 2
   {static} TITLE_CHARS: usize = 100
   -async {static} migrate(writer: &SqlitePool) -> Result<(), SessionError>
   -{static} title(text: &str) -> Option<String>
@@ -41,6 +51,7 @@ class "session (module)" as module <<functions>> {
   -{static} encode(msg: &Message) -> Result<(&'static str, String), SessionError>
   -{static} decode(body: &str) -> Result<Message, SessionError>
   -async {static} is_dir(path: &Path) -> bool
+  -async {static} restore(path: &Path, content: Option<&[u8]>) -> io::Result<()>
 }
 
 enum SessionError <<thiserror>> {
@@ -48,6 +59,8 @@ enum SessionError <<thiserror>> {
   InvalidWorkspace
   {field} Db(sqlx::Error)
   {field} Llm(LlmError)
+  {field} Io(std::io::Error)
+  InvalidIndex
 }
 
 class SessionSettings <<config>>
@@ -56,6 +69,8 @@ class Prompts <<prompts>>
 class SessionId <<types>>
 class Message <<types>>
 class SessionInfo <<types>>
+class RewindMode <<types>>
+class Rewound <<types>>
 
 SessionStore *-- SessionSettings
 Session ..> LlmClient
@@ -68,6 +83,10 @@ SessionStore ..> SessionError
 SessionStore ..> SessionInfo
 SessionStore ..> Message
 SessionStore ..> module : migrate, title
-Session ..> module : encode, now
+Session ..> module : encode, now, restore
+Session ..> Backups : creates
+Backups o-- SessionStore
+Session ..> RewindMode
+Session ..> Rewound
 
 @enduml

@@ -67,6 +67,8 @@ class convert <<module>> {
   +{static} session_info(info: core::SessionInfo) -> protocol::SessionInfo
   +{static} message(message: core::Message) -> protocol::Message
   +{static} event(event: core::Event) -> protocol::Event
+  +{static} core_rewind_mode(mode: protocol::RewindMode) -> core::RewindMode
+  +{static} rewind_result(rewound: core::Rewound) -> protocol::RewindResult
   +{static} error(error: RuntimeError) -> RpcError
 }
 

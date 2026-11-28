@@ -170,6 +170,15 @@ impl Connection {
                     .collect();
                 serde_json::to_value(messages).map_err(internal)
             }
+            ClientRequest::Rewind(params) => {
+                let id = self.opened(params.session_id)?;
+                let rewound = self
+                    .runtime
+                    .rewind(id, params.index, convert::core_rewind_mode(params.mode))
+                    .await
+                    .map_err(convert::error)?;
+                serde_json::to_value(convert::rewind_result(rewound)).map_err(internal)
+            }
         }
     }
 
@@ -878,6 +887,114 @@ mod tests {
         assert_eq!(
             c.error_code("session/open", sid(session)).await,
             code(ErrorCode::Busy)
+        );
+    }
+
+    fn rewind_params(session: SessionId, index: i64, mode: &str) -> Value {
+        json!({"session_id": session.to_string(), "index": index, "mode": mode})
+    }
+
+    #[tokio::test]
+    async fn rewind_returns_text_and_every_subscriber_gets_event() {
+        let mut h = harness(false).await;
+        let mut a = h.connect();
+        let mut b = h.connect();
+        let session = a.create(&h.workspace).await;
+        assert_eq!(b.result("session/open", sid(session)).await, Value::Null);
+        assert_eq!(
+            a.result(
+                "session/send",
+                json!({"session_id": session.to_string(), "text": "hi"})
+            )
+            .await,
+            Value::Null
+        );
+        turn_failed(&a.event().await, session);
+        turn_failed(&b.event().await, session);
+
+        let result = a
+            .result("session/rewind", rewind_params(session, 0, "all"))
+            .await;
+
+        assert_eq!(result, json!({"text": "hi", "files": []}));
+        let rewound = json!({
+            "jsonrpc": "2.0",
+            "method": "session/event",
+            "params": {"session_id": session.to_string(), "kind": {"type": "rewound"}},
+        });
+        assert_eq!(a.event().await, rewound);
+        assert_eq!(b.event().await, rewound);
+        assert_eq!(history_of(&mut b, session).await, json!([]));
+    }
+
+    async fn history_of(c: &mut Client, session: SessionId) -> Value {
+        c.result("session/history", sid(session)).await
+    }
+
+    #[tokio::test]
+    async fn rewind_on_session_not_opened_is_not_open() {
+        let mut h = harness(false).await;
+        let mut owner = h.connect();
+        let mut other = h.connect();
+        let session = owner.create(&h.workspace).await;
+        for target in [session, SessionId::new()] {
+            assert_eq!(
+                other
+                    .error_code("session/rewind", rewind_params(target, 0, "all"))
+                    .await,
+                code(ErrorCode::NotOpen)
+            );
+        }
+        assert_eq!(
+            owner.result("session/close", sid(session)).await,
+            Value::Null
+        );
+        assert_eq!(
+            owner
+                .error_code("session/rewind", rewind_params(session, 0, "all"))
+                .await,
+            code(ErrorCode::NotOpen)
+        );
+    }
+
+    #[tokio::test]
+    async fn rewind_with_bad_index_or_mode_is_invalid_params() {
+        let mut h = harness(false).await;
+        let mut c = h.connect();
+        let session = c.create(&h.workspace).await;
+        assert_eq!(
+            c.result(
+                "session/send",
+                json!({"session_id": session.to_string(), "text": "hi"})
+            )
+            .await,
+            Value::Null
+        );
+        turn_failed(&c.event().await, session);
+
+        let response = c
+            .call("session/rewind", rewind_params(session, 1, "files"))
+            .await;
+        assert_eq!(
+            response["error"],
+            json!({
+                "code": code(ErrorCode::InvalidParams),
+                "message": "runtime session: invalid message index",
+            })
+        );
+        for params in [
+            rewind_params(session, -1, "all"),
+            rewind_params(session, 0, "everything"),
+        ] {
+            assert_eq!(
+                c.error_code("session/rewind", params).await,
+                code(ErrorCode::InvalidParams)
+            );
+        }
+        assert_eq!(
+            c.result("session/rewind", rewind_params(session, 0, "conversation"))
+                .await,
+            json!({"text": "hi", "files": []})
         );
     }
 }

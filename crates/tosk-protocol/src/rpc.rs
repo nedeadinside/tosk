@@ -4,7 +4,7 @@ use serde::de::{self, DeserializeOwned, Unexpected};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::Value;
 
-use crate::types::{Event, SessionId};
+use crate::types::{Event, RewindMode, SessionId};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Version;
@@ -82,6 +82,7 @@ pub enum ClientRequest {
     Close(SessionParams),
     List,
     History(SessionParams),
+    Rewind(RewindParams),
 }
 
 impl ClientRequest {
@@ -98,6 +99,7 @@ impl ClientRequest {
             ClientRequest::Close(p) => ("session/close", serde_json::to_value(p)),
             ClientRequest::List => ("session/list", Ok(Value::Null)),
             ClientRequest::History(p) => ("session/history", serde_json::to_value(p)),
+            ClientRequest::Rewind(p) => ("session/rewind", serde_json::to_value(p)),
         };
         Request {
             jsonrpc: Version,
@@ -128,6 +130,7 @@ impl ClientRequest {
                 )),
             },
             "session/history" => decode(params).map(ClientRequest::History),
+            "session/rewind" => decode(params).map(ClientRequest::Rewind),
             _ => Err(RpcError::new(
                 ErrorCode::MethodNotFound,
                 format!("unknown method: {method}"),
@@ -162,8 +165,21 @@ pub struct SendParams {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RewindParams {
+    pub session_id: SessionId,
+    pub index: usize,
+    pub mode: RewindMode,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CreateResult {
     pub session_id: SessionId,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RewindResult {
+    pub text: String,
+    pub files: Vec<PathBuf>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -281,7 +297,7 @@ pub enum ServerMessage {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::types::{EventKind, Message, SessionInfo, ToolCall};
+    use crate::types::{EventKind, Message, RewindMode, SessionInfo, ToolCall};
     use serde_json::json;
 
     const ID: &str = "7f0c1e2d-3b4a-4c5d-8e6f-0a1b2c3d4e5f";
@@ -459,6 +475,11 @@ mod tests {
         roundtrip(ClientRequest::Close(SessionParams { session_id: sid() }));
         roundtrip(ClientRequest::List);
         roundtrip(ClientRequest::History(SessionParams { session_id: sid() }));
+        roundtrip(ClientRequest::Rewind(RewindParams {
+            session_id: sid(),
+            index: 2,
+            mode: RewindMode::Conversation,
+        }));
     }
 
     #[test]
@@ -493,6 +514,14 @@ mod tests {
             (
                 ClientRequest::History(SessionParams { session_id: sid() }),
                 "session/history",
+            ),
+            (
+                ClientRequest::Rewind(RewindParams {
+                    session_id: sid(),
+                    index: 0,
+                    mode: RewindMode::All,
+                }),
+                "session/rewind",
             ),
         ];
         for (call, method) in calls {
@@ -605,6 +634,69 @@ mod tests {
             serde_json::from_value::<CreateResult>(value).unwrap(),
             CreateResult { session_id: sid() }
         );
+    }
+
+    #[test]
+    fn rewind_result_json() {
+        let result = RewindResult {
+            text: "hi".into(),
+            files: vec!["/w/a.rs".into(), "/w/b.rs".into()],
+        };
+        let value = serde_json::to_value(&result).unwrap();
+        assert_eq!(
+            value,
+            json!({"text": "hi", "files": ["/w/a.rs", "/w/b.rs"]})
+        );
+        assert_eq!(
+            serde_json::from_value::<RewindResult>(value).unwrap(),
+            result
+        );
+    }
+
+    #[test]
+    fn rewind_params_json() {
+        let params = RewindParams {
+            session_id: sid(),
+            index: 3,
+            mode: RewindMode::Files,
+        };
+        let value = serde_json::to_value(params).unwrap();
+        assert_eq!(
+            value,
+            json!({"session_id": ID, "index": 3, "mode": "files"})
+        );
+        assert_eq!(
+            serde_json::from_value::<RewindParams>(value).unwrap(),
+            params
+        );
+        let cases = [
+            json!({"session_id": ID, "index": -1, "mode": "all"}),
+            json!({"session_id": ID, "index": "0", "mode": "all"}),
+            json!({"session_id": ID, "index": 0, "mode": "nothing"}),
+            json!({"session_id": ID, "index": 0}),
+            json!({"session_id": ID, "mode": "files"}),
+        ];
+        for value in cases {
+            assert!(
+                serde_json::from_value::<RewindParams>(value.clone()).is_err(),
+                "{value}"
+            );
+        }
+    }
+
+    #[test]
+    fn rewind_with_bad_params_is_invalid_params() {
+        let cases = [
+            json!({"session_id": ID, "index": -1, "mode": "all"}),
+            json!({"session_id": ID, "index": 0, "mode": "nothing"}),
+            json!({"session_id": ID, "index": 0}),
+            Value::Null,
+        ];
+        for params in cases {
+            let err =
+                ClientRequest::from_request(request("session/rewind", params.clone())).unwrap_err();
+            assert_eq!(err.code, ErrorCode::InvalidParams as i32, "{params}");
+        }
     }
 
     #[test]
@@ -726,6 +818,24 @@ mod tests {
                 4,
                 r#"{"jsonrpc":"2.0","id":4,"method":"session/send","params":{"session_id":"SID","text":"and now?"}}"#,
             ),
+            (
+                ClientRequest::Rewind(RewindParams {
+                    session_id: sid(),
+                    index: 0,
+                    mode: RewindMode::All,
+                }),
+                5,
+                r#"{"jsonrpc":"2.0","id":5,"method":"session/rewind","params":{"session_id":"SID","index":0,"mode":"all"}}"#,
+            ),
+            (
+                ClientRequest::Rewind(RewindParams {
+                    session_id: sid(),
+                    index: 1,
+                    mode: RewindMode::Files,
+                }),
+                6,
+                r#"{"jsonrpc":"2.0","id":6,"method":"session/rewind","params":{"session_id":"SID","index":1,"mode":"files"}}"#,
+            ),
         ];
         for (call, id, expected) in cases {
             let expected = line(expected);
@@ -784,6 +894,34 @@ mod tests {
                     RpcError::new(ErrorCode::Busy, "session is busy"),
                 )),
                 r#"{"jsonrpc":"2.0","id":4,"error":{"code":-32002,"message":"session is busy"}}"#,
+            ),
+            (
+                ServerMessage::Notification(Notification::event(Event {
+                    session_id: sid(),
+                    kind: EventKind::Rewound,
+                })),
+                r#"{"jsonrpc":"2.0","method":"session/event","params":{"session_id":"SID","kind":{"type":"rewound"}}}"#,
+            ),
+            (
+                ServerMessage::Response(Response::ok(
+                    5,
+                    serde_json::to_value(RewindResult {
+                        text: "hi".into(),
+                        files: vec!["/home/user/project/a.rs".into()],
+                    })
+                    .unwrap(),
+                )),
+                r#"{"jsonrpc":"2.0","id":5,"result":{"text":"hi","files":["/home/user/project/a.rs"]}}"#,
+            ),
+            (
+                ServerMessage::Response(Response::err(
+                    Some(6),
+                    RpcError::new(
+                        ErrorCode::InvalidParams,
+                        "runtime session: invalid message index",
+                    ),
+                )),
+                r#"{"jsonrpc":"2.0","id":6,"error":{"code":-32602,"message":"runtime session: invalid message index"}}"#,
             ),
         ];
         for (message, expected) in cases {

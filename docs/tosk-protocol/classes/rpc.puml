@@ -23,6 +23,7 @@ enum ClientRequest {
   {field} Close(SessionParams)
   List
   {field} History(SessionParams)
+  {field} Rewind(RewindParams)
   +into_request(self, id: u64) -> Request
   +{static} from_request(request: Request) -> Result<ClientRequest, RpcError>
 }
@@ -40,8 +41,19 @@ class SendParams <<struct, serde>> {
   +text: String
 }
 
+class RewindParams <<struct, serde>> {
+  +session_id: SessionId
+  +index: usize
+  +mode: RewindMode
+}
+
 class CreateResult <<struct, serde>> {
   +session_id: SessionId
+}
+
+class RewindResult <<struct, serde>> {
+  +text: String
+  +files: Vec<PathBuf>
 }
 
 class Response <<struct, serde>> {
@@ -93,6 +105,7 @@ enum ServerMessage <<serde, untagged>> {
 
 class SessionId <<types>>
 class Event <<types>>
+class RewindMode <<types>>
 
 Request *-- Version
 Request ..> Response : parse error
@@ -100,6 +113,7 @@ ClientRequest ..> Request : into / from
 ClientRequest *-- CreateParams
 ClientRequest *-- SessionParams
 ClientRequest *-- SendParams
+ClientRequest *-- RewindParams
 ClientRequest ..> RpcError
 Response *-- Version
 Response *-- Outcome
@@ -113,4 +127,6 @@ ServerMessage *-- Notification
 SessionParams *-- SessionId
 SendParams *-- SessionId
 CreateResult *-- SessionId
+RewindParams *-- SessionId
+RewindParams *-- RewindMode
 @enduml

@@ -147,6 +147,7 @@ fn print_event(kind: EventKind) -> std::io::Result<bool> {
         EventKind::TurnFinished => println!("\n[turn finished]"),
         EventKind::TurnCancelled => println!("\n[turn cancelled]"),
         EventKind::TurnFailed(e) => println!("\n[turn failed] {e}"),
+        EventKind::Rewound => println!("[rewound]"),
     }
     Ok(end)
 }

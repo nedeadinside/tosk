@@ -13,6 +13,7 @@ class Runtime <<struct, Clone>> {
   +async send(&self, id: SessionId, text: String) -> Result<(), RuntimeError>
   +async cancel(&self, id: SessionId) -> Result<(), RuntimeError>
   +async close(&self, id: SessionId) -> Result<(), RuntimeError>
+  +async rewind(&self, id: SessionId, index: usize, mode: RewindMode) -> Result<Rewound, RuntimeError>
   +async list(&self) -> Result<Vec<SessionInfo>, RuntimeError>
   +async history(&self, id: SessionId) -> Result<Vec<Message>, RuntimeError>
   +async shutdown(&self)
@@ -41,12 +42,15 @@ enum Command {
   {field} Close { id, reply: Reply<()> }
   {field} Shutdown { reply: oneshot::Sender<()> }
   {field} Loaded { id, result: Result<(Session, String), SessionError>, reply: Reply<SessionId> }
+  {field} Rewind { id, index: usize, mode: RewindMode, reply: Reply<Rewound> }
+  {field} Rewound { id, result: Result<Rewound, RuntimeError>, reply: Reply<Rewound> }
 }
 
 enum SessionState {
   Loading
   {field} Idle(AgentHandle)
   {field} Running(AgentHandle, CancellationToken)
+  {field} Rewinding(AgentHandle)
   {field} Closing(Option<Reply<()>>)
 }
 
@@ -70,6 +74,8 @@ class SessionId <<types>>
 class Event <<types>>
 class SessionInfo <<types>>
 class Message <<types>>
+class RewindMode <<types>>
+class Rewound <<types>>
 
 Runtime ..> Command : sends
 Runtime ..> Settings : start loads
@@ -85,4 +91,6 @@ Runtime ..> SessionInfo
 Runtime ..> Message
 Runtime ..> SessionId
 Runtime ..> RuntimeError
+Runtime ..> RewindMode
+Runtime ..> Rewound
 @enduml

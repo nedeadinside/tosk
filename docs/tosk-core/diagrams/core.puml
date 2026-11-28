@@ -46,7 +46,7 @@ runtime --> prompts : init,\nsystem prompt on load
 runtime --> llm : init
 runtime --> tools : init
 
-agent --> session : history,\ncompaction
+agent --> session : history,\ncompaction, rewind
 agent --> llm : chat request
 agent --> tools : tool calls
 session --> llm : summarize
@@ -54,6 +54,7 @@ session --> prompts : compaction prompt
 
 tools --> memory : memory tool
 tools --> skills : skill tool
+tools --> session : file backups
 prompts --> memory : snapshot
 prompts --> skills : find
 memory --> pFs : delegate
@@ -64,6 +65,7 @@ prompts --> pFs : delegate
 config --> pFs : delegate
 config --> pVars : delegate
 session --> pDb : delegate
+session --> pFs : restore files
 pEnv -down-( IEnv
 pLlm -down-( ILlm
 pFs -down-( IFs

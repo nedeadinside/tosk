@@ -26,7 +26,7 @@ The interaction ideas (block feed with folding tool calls, `@` file picker, `/` 
 - Everything goes through one `mpsc` channel of `AppEvent`: terminal input (crossterm `EventStream`), server messages from the reader task, connection changes, finished file listings and a 100 ms tick.
 - The loop takes an event, calls `App::update`, runs the returned effects and redraws if `App` says something changed. The tick redraws only while a spinner or a flash message is on screen.
 - `App::update` does no IO. Effects are data: `Request(ClientRequest)`, `Copy(String)`, `ListFiles(PathBuf)`, `Reconnect`, `Quit`. The loop runs them: writes the request line, writes an OSC 52 sequence, spawns `ignore` in `spawn_blocking`, spawns `daemon::connect`, leaves the loop.
-- `App` picks request ids itself and keeps `pending: HashMap<u64, Pending>` saying what each request was for (`Create {tab}`, `Open {tab}`, `Send {tab}`, `History {tab, upto}`, `List`, `Cancel`, `Close`). A response is matched by id and handed to the right tab. Responses for a tab that is already closed are dropped.
+- `App` picks request ids itself and keeps `pending: HashMap<u64, Pending>` saying what each request was for (`Create {tab}`, `Open {tab}`, `Send {tab}`, `History {tab, upto}`, `Rewind {tab, mode}`, `List`, `Cancel`, `Close`). A response is matched by id and handed to the right tab. Responses for a tab that is already closed are dropped.
 - `toskd` answers the requests of one connection in order, so the latest `session/history` response is always the newest data.
 - Tabs have a local `TabId`, because a new tab has no session id yet. Events are routed by `session_id`. Events of sessions without a tab are ignored.
 
@@ -74,7 +74,7 @@ From top to bottom:
 | input | 1-8 | text area of the current tab, grows with its lines, then scrolls |
 | hints | 1 | keys for the current focus |
 
-Popups (`@` files, `/` commands, session picker, confirm, help) are drawn over the feed, right above the input or centered.
+Popups (`@` files, `/` commands, session picker, rewind, confirm, help) are drawn over the feed, right above the input or centered.
 
 ## Tabs
 
@@ -110,7 +110,7 @@ A tab keeps three lists:
 |---|---|---|
 | `history` | last `session/history` response | until the next reload |
 | `preview` | items made from events and from the message just sent | until a reload that covers them |
-| `notices` | local blocks: turn failed, turn cancelled, compaction failed | as long as the tab, not stored anywhere |
+| `notices` | local blocks: turn failed, turn cancelled, compaction failed, rewound | as long as the tab, not stored anywhere |
 
 ![drawing a session](./diagrams/draw.png)
 
@@ -118,6 +118,7 @@ A tab keeps three lists:
 - A tab that joins a running turn can get history that already holds the start of what the preview shows, because the agent stores an assistant message before it sends `tool_started`. When a history response contains the `call_id` of a preview tool item, that item and every preview item before it are dropped. Text chunks after the last stored step can still repeat until `turn_*`, as the protocol docs allow.
 - Every preview item gets a number from a counter of the tab. On a `turn_*` event the tab sends `session/history` with `upto` = the next number. When that response arrives, `history` is replaced and preview items with numbers below `upto` are dropped. Items that came later belong to a newer turn and stay. Until the response arrives, the old preview stays on screen, so the answer does not blink.
 - A notice is created as a preview item, so it shows at once. When the reload that covers it arrives, it is anchored after the last message of the new history and stays there.
+- A `rewound` event reloads history the same way as `turn_*`: `session/history` with `upto`, preview items below it dropped. History can get shorter. Notices anchored after a message that is gone are dropped, and so are fold states keyed by the index of a message that is gone.
 - The message just sent is shown right away as a preview user item. If `session/send` fails, the item is removed, the text goes back into the input if the input is empty, and the error is flashed.
 - `NotOpen` from `session/send` means the agent of the session died (see `tosk-protocol`, Subscriptions). The tab goes to `Opening`, sends `session/open`, reloads history and then sends the same text again, once. A second `NotOpen` is handled like any other error.
 
@@ -125,11 +126,11 @@ Blocks in order: history blocks with anchored notices in between, then preview b
 
 | Block | From | Shows |
 |---|---|---|
-| user | `Message::User`, preview user item | `› ` and the text |
+| user | `Message::User` (with its index in `history`), preview user item (no index) | `› ` and the text |
 | assistant | `Message::Assistant` text, preview `chunk`s | markdown |
 | tool | each `ToolCall` with its `ToolResult` (matched by `call_id`), preview `tool_started` / `tool_finished` | see Tools |
 | compaction | `Message::Compaction` | `── context compacted ──`, unfolded: the summary as markdown |
-| notice | `notices` | the error or `cancelled`, in red or dim |
+| notice | `notices` | the error or `cancelled`, in red or dim; `rewound` and its paths, dim |
 
 - The user message right after a `Compaction` message is the repeated question and is not drawn.
 - Preview `chunk`s are appended to the last preview assistant block. A chunk that comes after a tool block starts a new assistant block.
@@ -206,6 +207,7 @@ Typing `/` as the first character of the input opens the command popup, filtered
 | `/close` | Alt+W |
 | `/sessions` | Alt+R |
 | `/help` | F1 |
+| `/rewind` | Esc twice on an idle tab |
 | `/quit` | Ctrl+C twice |
 
 - Enter runs the chosen command and clears the input. An unknown command flashes `unknown command /x` and keeps the text.
@@ -230,6 +232,48 @@ Typing `/` as the first character of the input opens the command popup, filtered
 - Up/Down choose, Enter opens: switches to the session's tab if it has one, otherwise opens a new tab in `Opening` and sends `session/open`. Esc closes the picker.
 - `session/open` errors: `NotFound` and `InvalidWorkspace` close the tab and flash the error. `Busy` (the session is loading or closing) is retried every 200 ms, at most 25 times, then handled like the other errors.
 
+## Rewind
+
+Rolls the session back to one of the user's messages: that message and everything after it are deleted, its text comes back into the input, and files changed by `edit_file` and `write_file` since then are restored (see `docs/tosk-core/`, Rewind). Changes made through `shell` are not restored. There is no redo.
+
+```text
+ ┌ Rewind ───────────────────────────────────────────────┐
+ │   add a compaction test                                │
+ │ › fix the flaky daemon test                            │
+ │   now run clippy                                       │
+ ├───────────────────────────────────────────────────────┤
+ │ › conversation and files   conversation   files        │
+ └ enter rewind · esc close ─────────────────────────────┘
+```
+
+Opening, on an `Idle` tab with a session:
+
+- `/rewind`;
+- Esc twice in input focus with no popup open: the first Esc flashes `esc again to rewind`, a second Esc within 2 seconds opens the popup;
+- `r` on a user block in feed focus: the popup opens with that message chosen. `r` on a preview user block does nothing.
+
+On other tabs:
+
+- `Running`, `Creating`, `Opening`: `/rewind` and `r` flash `agent is working, esc to cancel`. Esc on a `Running` tab cancels the turn as before.
+- `Draft`: nothing happens.
+- `Disconnected`: `not connected` is flashed.
+- A tab whose history has no user message flashes `nothing to rewind`.
+
+The popup:
+
+- One row per user message of the tab's `history`: the first line of its text, cut to the width. The repeated question after a `compaction` message is hidden, as in the feed. Preview items are not listed. Messages have no time, so rows show none.
+- Oldest at the top, newest at the bottom. The newest is chosen when the popup opens. At most 10 rows are visible, and the list scrolls to keep the chosen row in view.
+- Under the list is the mode row: `conversation and files`, `conversation`, `files` (`all`, `conversation`, `files` in the protocol). The chosen mode has `›` and is bold. ←/→ or Tab switch it. Each time the popup opens, the mode is `conversation and files`.
+- Up/Down choose a message. Enter closes the popup and sends `session/rewind` with the message's index in `history` and the mode. Esc closes the popup.
+- The popup is drawn right above the input.
+
+When the response arrives:
+
+- In `all` and `conversation` mode the input text is replaced with `text`, the cursor goes to its end, and Up/Down input history starts over. In `files` mode the input is not touched.
+- A dim notice is added: `rewound · restored N files` (`1 file` for one) and one path per line under it, relative to the workspace when the file is inside it. With no files it is just `rewound`. The notice is a preview item, and the tab also sends `session/history` with `upto`, so the notice gets anchored even if the reload from the `rewound` event came first. Only the client that asked shows the notice.
+- Every client of the session reloads history on the `rewound` event (see Feed).
+- An error is flashed in red with its message. `Busy` is not retried. After `NotOpen` the next send reopens the session as described in Feed.
+
 ## Keys
 
 Global, unless a popup is open:
@@ -252,7 +296,7 @@ Input focus (default):
 |---|---|
 | Enter | send |
 | Shift+Enter, Alt+Enter, Ctrl+J | new line |
-| Esc | cancel the running turn (`session/cancel`, flashes `cancelling…`); nothing if idle |
+| Esc | cancel the running turn (`session/cancel`, flashes `cancelling…`); on an `Idle` tab with a session, pressed twice within 2 seconds: rewind popup |
 | Up / Down | input history (see Input), otherwise cursor |
 | Alt+↑ | move focus to the feed, cursor on the last block |
 | anything else | text area |
@@ -265,6 +309,7 @@ Feed focus:
 | g / G, Home / End | first / last block |
 | Space, Enter | fold / unfold the block |
 | y | copy the block text (OSC 52): user and assistant text, tool args and full result, the summary |
+| r | user block: rewind popup with this message chosen (see Rewind); nothing on other blocks |
 | Esc, i, Alt+↓ | back to the input |
 | other printable key | back to the input, the key is typed there |
 
@@ -274,10 +319,11 @@ Popups:
 |---|---|
 | ↑ / ↓ | choose |
 | Enter (and Tab in `@`) | pick |
+| ← / →, Tab | rewind popup: switch mode |
 | Esc | close |
 | y / n | confirm popup only |
 
-- Esc checks in order: popup open → close it; feed focus → back to input; turn running → cancel. One Esc never does two of these.
+- Esc checks in order: popup open → close it; feed focus → back to input; turn running → cancel; `Idle` tab with a session → first press flashes `esc again to rewind`, a second press within 2 seconds opens the rewind popup. One Esc never does two of these. Only an Esc that reached the last step counts as the first press, so the Esc that cancelled a turn or closed a popup does not.
 - Some terminals take Alt+1…9 or Alt+arrows for their own tabs. Alt+R and the picker always work as a fallback.
 
 ## Connection
@@ -302,6 +348,8 @@ Popups:
 
 ## Protocol changes
 
+### Session picker
+
 The picker needs a title and the time of the last activity, so `SessionInfo` has two fields, in `tosk-core` and in `tosk-protocol`:
 
 | Field | Type | Value |
@@ -314,6 +362,16 @@ The picker needs a title and the time of the last activity, so `SessionInfo` has
 - `title` is read in the list query: `json_extract(body, '$.text')` of the first message with `kind = 'user'`, then cut in Rust.
 - The list order does not change.
 - `toskd` `convert::session_info` copies both fields.
+
+### Rewind
+
+Rewind needs one method and one event. They are described in the docs of each crate:
+
+| Crate | What |
+|---|---|
+| `tosk-core` | `file_backups` table (schema version 2), backups in `edit_file` and `write_file`, `Runtime::rewind`, `RewindMode`, `Rewound`, `EventKind::Rewound` |
+| `tosk-protocol` | `session/rewind {session_id, index, mode}` → `{text, files}`, event `rewound` |
+| `toskd` | forwards `session/rewind`, `convert::core_rewind_mode`, `convert::rewind_result`, sends `rewound` to subscribers |
 
 ## Dependencies
 
@@ -334,7 +392,7 @@ The picker needs a title and the time of the last activity, so `SessionInfo` has
 
 ## Tests
 
-- `App::update` is tested without a terminal or socket: feed `AppEvent`s, check state and returned effects. Cases: draft → create → send, history reload with `upto`, notices anchoring, compaction re-ask hidden, Esc order, Ctrl+C double press, reconnect reopening tabs, `Busy` retry, picker filter and scope.
+- `App::update` is tested without a terminal or socket: feed `AppEvent`s, check state and returned effects. Cases: draft → create → send, history reload with `upto`, notices anchoring, compaction re-ask hidden, Esc order, Ctrl+C double press, reconnect reopening tabs, `Busy` retry, picker filter and scope. Rewind: Esc double press and its 2 second window, Esc order with the double press, `/rewind` and `r` on `Running`, `Draft` and `Disconnected` tabs, `r` choosing its message, re-asks hidden in the list, mode switching, input replaced except in `files` mode, notice text, `rewound` event reloading history and dropping notices and fold states of gone messages, `Busy` flashed without retry.
 - `feed`, `markdown` and `files` are plain functions with unit tests.
 - `ui` is tested with ratatui `TestBackend`: draw a prepared `App`, check that the buffer has the expected rows.
 - `daemon::connect` is new code in `tosk`: try to connect; spawn `toskd` from the directory of the `tosk` executable or from `PATH`, detached in its own process group, `stdin` null, `stdout`/`stderr` appended to `toskd.log` (directory created with mode `0700` first); retry every 50 ms for up to 5 seconds; exit code 2 → spawn again; any other exit → error with the last 20 lines of `toskd.log`; timeout → error with the path of `toskd.log`. Tests use a temp `TOSK_HOME` with a fake listener, and with a fake `toskd` script that exits with code 2 or 1.

@@ -10,10 +10,10 @@ Agent harness library. `toskd` calls it through `API` and gets events back throu
 |---|---|
 | `runtime` | Entry point. An actor task that owns active sessions, handles API calls one at a time and forwards agent events |
 | `agent` | Agent loop, one per active session |
-| `session` | Shared SQLite storage, history of each session, compaction (`llm` and `prompts` are passed in as arguments) |
+| `session` | Shared SQLite storage, history of each session, compaction (`llm` and `prompts` are passed in as arguments), file backups and rewind |
 | `prompts` | Built-in system and compaction prompts, optional override files, `AGENTS.md` instructions; builds the system prompt of a session |
 | `llm` | Requests to an OpenAI-compatible API; one client serves all sessions |
-| `tools` | Tool registry; tools run in the session workspace |
+| `tools` | Tool registry; tools run in the session workspace; `edit_file` and `write_file` back up a file before they change it |
 | `memory` | Notes the agent saves for later sessions: global and per project, one Markdown file per note |
 | `skills` | Finds skills in `.agents/skills` directories and reads their files |
 | `config` | Settings from `config.toml`; the API key from the environment or `.env` |
@@ -33,11 +33,17 @@ Session states inside `runtime`:
 | `Loading` | load succeeded / failed / finished during shutdown | `Idle` / removed / removed, `ShuttingDown` |
 | `Idle` | `send` | `Running`; if the agent is gone: removed, `NotActive` |
 | `Running` | `Turn*` event | `Idle` |
-| `Idle` / `Running` | `close` | `Closing` (turn cancelled, handle dropped) |
+| `Idle` | `rewind` | `Rewinding`; if the agent is gone: removed, `NotActive` |
+| `Rewinding` | `Rewound` command | `Idle`, `rewind` answered |
+| `Idle` / `Running` / `Rewinding` | `close` | `Closing` (turn cancelled, handle dropped) |
 | `Closing` | `Turn*` event | `Closing`, event forwarded |
+| `Closing` | `Rewound` command | `Closing`, `rewind` answered |
 | `Closing` | agent task exited | removed, `close` answered |
-| `Idle` / `Running` | agent task panicked | removed, `TurnFailed` sent |
+| `Idle` / `Running` / `Rewinding` | agent task panicked | removed, `TurnFailed` sent |
 | `Loading` / `Closing` | `create` / `open` / `send` / `close` | `Busy` |
+| `Running` / `Rewinding` | `send` | `Busy` |
+| `Loading` / `Running` / `Rewinding` / `Closing` | `rewind` | `Busy` |
+| - | `send` / `cancel` / `close` / `rewind` | `NotActive` |
 | not `Running` | `cancel` | nothing happens |
 
 ## Configuration
@@ -229,8 +235,76 @@ Roots, from lowest to highest priority:
 - Token count of a session is the last `usage` reported by `llm` plus a rough estimate (chars / 4) for messages after it. It is recalculated on `load` and after compaction.
 - Old messages stay in the database, but history is read starting from the last compaction.
 - `list` returns `SessionInfo` with `title` and `updated_at` for the session picker of `tosk`. `title` comes from `json_extract(body, '$.text')` of the first message with `kind = 'user'`, then its first line is trimmed and cut to 100 characters in Rust. `updated_at` is a column of `sessions`: `create` sets it to `created_at`, `append` inserts the message and updates it in one transaction, compaction updates it in the transaction that stores the summary. The list order stays by the last message id.
-- The schema version is `PRAGMA user_version`. At version 0 with an existing `sessions` table without `updated_at`, the store runs `ALTER TABLE sessions ADD COLUMN updated_at INTEGER NOT NULL DEFAULT 0` and `UPDATE sessions SET updated_at = created_at`, then sets version 1. A new database gets the column in `CREATE TABLE` and version 1.
+- The schema version is `PRAGMA user_version`, the current one is 2. At version 0 with an existing `sessions` table without `updated_at`, the store runs `ALTER TABLE sessions ADD COLUMN updated_at INTEGER NOT NULL DEFAULT 0` and `UPDATE sessions SET updated_at = created_at`. Then it runs every statement of `SCHEMA` (all `CREATE ... IF NOT EXISTS`), which adds `file_backups` to a version 1 database, and sets version 2. A new database gets all tables from `SCHEMA` and version 2.
 - `list` and `history` read the database directly, not through the actor. `history` returns every stored message of the session, including the ones before compactions, while the model only gets history from the last compaction.
+
+## Rewind
+
+The user rolls a session back to one of their earlier messages. That message and everything after it are deleted, its text goes back to the client for editing, and files that `edit_file` and `write_file` changed since then are restored. There is no redo: what is deleted is gone.
+
+![rewind](./diagrams/rewind.png)
+
+`Runtime::rewind(id, index, mode) -> Result<Rewound, RuntimeError>`:
+
+| `mode` | Files | Database |
+|---|---|---|
+| `RewindMode::All` | restored | messages with `id >=` target and backups with `message_id >=` target deleted |
+| `RewindMode::Conversation` | not touched | same as `All` |
+| `RewindMode::Files` | restored | backups with `message_id >=` target deleted, messages stay |
+
+- `index` is a position in `Runtime::history`, the list clients draw. It must point to a `Message::User`. An index out of range, a message of another kind, or the user message right after a `Compaction` (the repeated question) is `SessionError::InvalidIndex` (`invalid message index`). The repeated question is rejected because the backups of its turn belong to the original message.
+- The target is the `messages.id` of that message.
+- The session must be active and idle. Not active is `NotActive`. Loading, running a turn, closing or another rewind is `Busy`. During shutdown it is `ShuttingDown`.
+- `Rewound.text` is the text of the target message, in every mode. `Rewound.files` are the restored or deleted paths, sorted; empty in `Conversation` mode.
+- After a successful rewind the agent sends `EventKind::Rewound`, and the runtime forwards it like any other event. Clients reload history on it.
+- `index` refers to the stored messages at the moment of the call. Appending messages does not move earlier positions, so a client hits another message only if another client rewound the same session after this one last loaded history.
+- `tosk-dev` prints `[rewound]` for the event and has no rewind command.
+
+### Backups
+
+```text
+CREATE TABLE IF NOT EXISTS file_backups (session_id TEXT NOT NULL REFERENCES sessions(id), message_id INTEGER NOT NULL, path TEXT NOT NULL, content BLOB, PRIMARY KEY (session_id, message_id, path))
+```
+
+| Column | Value |
+|---|---|
+| `session_id` | session of the turn |
+| `message_id` | `messages.id` of the user message that started the turn |
+| `path` | absolute path as `resolve` returned it, UTF-8 text |
+| `content` | the file before its first change in that turn, raw bytes; `NULL` if the file did not exist |
+
+- `Session::append` returns the `messages.id` of the stored message. The agent keeps the id of the turn's user message and passes `Session::backups(id)` to the tools in `ToolContext.backups`. A compaction inside the turn does not change the id.
+- `Backups::save(path)` reads the file (`NotFound` gives `NULL`) and runs `INSERT OR IGNORE` on the writer pool. Only the first backup of a path per turn is kept.
+- `edit_file` calls `save` after `old` matched exactly once, right before the write. `write_file` calls it before it creates parent directories.
+- If `save` fails, the tool returns `ToolError::Backup` (`backup failed: <error>`) and does not touch the file. The model gets an `error` result. A path that is not valid UTF-8 fails the backup.
+- There is no size limit.
+- `ToolContext.backups` is `Option<Backups>`. The agent always sets it. `None` skips backups and is used only in tool unit tests.
+- No other tool backs up. Changes made through `shell` (and anything it runs) are not restored, and neither are `memory` notes or directories created by `write_file`. Git is not needed.
+- A backup without a change (the tool was cancelled or failed after `save`) does no harm: restoring it writes the same content back.
+
+### Restore
+
+`Session::rewind(index, mode)` runs in the agent task:
+
+1. Read `id` and `kind` of all messages of the session, find the target, read its text.
+2. In `All` and `Files` mode, read the earliest backup of every path from the target on: `SELECT path, content, MIN(message_id) FROM file_backups WHERE session_id = ? AND message_id >= ? GROUP BY path ORDER BY path`. SQLite takes the bare columns from the row with the minimum. That is each file as it was before its first change at or after the target.
+3. For each path in that order: with `content`, create the parent directories and write the bytes; with `NULL`, remove the file. A file that is already missing is fine.
+4. One transaction: in `All` and `Conversation` mode `DELETE FROM messages WHERE session_id = ? AND id >= ?` and `UPDATE sessions SET updated_at = ? WHERE id = ?` with now; in every mode `DELETE FROM file_backups WHERE session_id = ? AND message_id >= ?`.
+5. In `All` and `Conversation` mode the session recounts its tokens from `history()`.
+
+- Files come first, then the database. If a file fails, `rewind` returns `SessionError::Io` (`session io: <error>`) and the database is not touched. Files written before the failure stay written. The backups are still there, so the same rewind can be run again.
+- A restore writes over the current file. Changes made to it after the backup, by the user, by `shell` or by another session in the same workspace, are lost.
+- The agent reads history from the database on every step, so the token count is the only state it has to reload. If a `Compaction` message was deleted, the model again sees history from the previous compaction, or from the start. Rewinding past a compaction is allowed.
+- Rewinding to the first message leaves a session without messages. It stays in the database, and its `title` becomes `None`.
+
+### Rewind in the actor
+
+- `Command::Rewind` on an `Idle` session sends `AgentRequest::Rewind` to the agent and sets `Rewinding`. A task waits for the agent's reply and sends `Command::Rewound` back to the actor through the same weak sender as the load task. The actor sets `Idle` and answers the caller.
+- The agent runs `Session::rewind`, sends `EventKind::Rewound` if it succeeded, then replies.
+- Errors of `Session::rewind` reach the caller as `RuntimeError::Session`, so `InvalidIndex` is `RuntimeError::Session(SessionError::InvalidIndex)`.
+- If the reply sender is dropped (the agent panicked), the result is `NotActive`.
+- `close` during a rewind drops the handle. The agent still gets the queued rewind, finishes it, exits, and then `close` is answered.
+- Shutdown treats `Rewinding` like `Idle`: `Closing`, handle dropped. The agent finishes the rewind before it exits.
 
 ## Classes
 

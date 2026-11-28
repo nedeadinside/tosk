@@ -68,6 +68,18 @@ enum EventKind {
   TurnFinished
   TurnCancelled
   {field} TurnFailed(String)
+  Rewound
+}
+
+enum RewindMode {
+  All
+  Conversation
+  Files
+}
+
+class Rewound <<struct>> {
+  +text: String
+  +files: Vec<PathBuf>
 }
 
 SessionInfo *-- SessionId

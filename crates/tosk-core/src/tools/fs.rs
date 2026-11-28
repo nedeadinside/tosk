@@ -1,3 +1,5 @@
+use std::path::Path;
+
 use async_trait::async_trait;
 use serde_json::{Value, json};
 
@@ -67,6 +69,7 @@ impl Tool for WriteFile {
         let raw = str_arg(&args, "path")?;
         let content = str_arg(&args, "content")?;
         let path = resolve(&ctx.workspace, raw)?;
+        backup(ctx, &path).await?;
         if let Some(parent) = path.parent() {
             tokio::fs::create_dir_all(parent).await?;
         }
@@ -110,6 +113,7 @@ impl Tool for EditFile {
         match text.matches(old).count() {
             0 => Err(ToolError::InvalidArgs(format!("`old` not found in {raw}"))),
             1 => {
+                backup(ctx, &path).await?;
                 tokio::fs::write(&path, text.replacen(old, new, 1)).await?;
                 Ok(format!("edited {raw}"))
             }
@@ -120,15 +124,82 @@ impl Tool for EditFile {
     }
 }
 
+/// Backs up a file before a tool changes it, if the context has backups.
+///
+/// - `ctx`: tool context.
+/// - `path`: resolved file path.
+/// - returns: unit or `ToolError::Backup`.
+async fn backup(ctx: &ToolContext, path: &Path) -> Result<(), ToolError> {
+    match &ctx.backups {
+        Some(backups) => backups.save(path).await.map_err(ToolError::Backup),
+        None => Ok(()),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::session::{Session, SessionError, SessionStore};
+    use crate::testing::open_store;
+    use crate::types::{Message, RewindMode, SessionId};
+    use std::path::PathBuf;
+    use std::sync::Arc;
+    use tempfile::TempDir;
     use tokio_util::sync::CancellationToken;
+
+    struct Backed {
+        _db: TempDir,
+        _dir: TempDir,
+        store: Arc<SessionStore>,
+        session: Session,
+        ctx: ToolContext,
+    }
+
+    async fn backed() -> Backed {
+        let db = tempfile::tempdir().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let store = open_store(db.path()).await;
+        let mut session = store
+            .create(SessionId::new(), dir.path().to_path_buf())
+            .await
+            .unwrap();
+        let message = session
+            .append(Message::User { text: "go".into() })
+            .await
+            .unwrap();
+        let ctx = ToolContext {
+            workspace: session.workspace().to_path_buf(),
+            cancel: CancellationToken::new(),
+            backups: Some(session.backups(message)),
+        };
+        Backed {
+            _db: db,
+            _dir: dir,
+            store,
+            session,
+            ctx,
+        }
+    }
+
+    impl Backed {
+        fn path(&self, name: &str) -> PathBuf {
+            self.ctx.workspace.join(name)
+        }
+
+        async fn restore(&mut self) -> Vec<PathBuf> {
+            self.session
+                .rewind(0, RewindMode::Files)
+                .await
+                .unwrap()
+                .files
+        }
+    }
 
     fn ctx(dir: &tempfile::TempDir) -> ToolContext {
         ToolContext {
             workspace: dir.path().to_path_buf(),
             cancel: CancellationToken::new(),
+            backups: None,
         }
     }
 
@@ -233,5 +304,104 @@ mod tests {
             let err = tool.call(args.clone(), &ctx(&dir)).await.unwrap_err();
             assert!(matches!(err, ToolError::InvalidArgs(_)), "{args}");
         }
+    }
+
+    #[tokio::test]
+    async fn write_backs_up_existing_and_new_files() {
+        let mut b = backed().await;
+        std::fs::write(b.path("a.txt"), "old").unwrap();
+        WriteFile
+            .call(json!({"path": "a.txt", "content": "new"}), &b.ctx)
+            .await
+            .unwrap();
+        WriteFile
+            .call(json!({"path": "d/e.txt", "content": "x"}), &b.ctx)
+            .await
+            .unwrap();
+
+        let files = b.restore().await;
+
+        assert_eq!(files, vec![b.path("a.txt"), b.path("d/e.txt")]);
+        assert_eq!(std::fs::read_to_string(b.path("a.txt")).unwrap(), "old");
+        assert!(!b.path("d/e.txt").exists());
+        assert!(b.path("d").is_dir());
+    }
+
+    #[tokio::test]
+    async fn write_keeps_first_backup_of_turn() {
+        let mut b = backed().await;
+        std::fs::write(b.path("a.txt"), "v0").unwrap();
+        for content in ["v1", "v2"] {
+            WriteFile
+                .call(json!({"path": "a.txt", "content": content}), &b.ctx)
+                .await
+                .unwrap();
+        }
+
+        assert_eq!(b.restore().await, vec![b.path("a.txt")]);
+        assert_eq!(std::fs::read_to_string(b.path("a.txt")).unwrap(), "v0");
+    }
+
+    #[tokio::test]
+    async fn edit_backs_up_before_change() {
+        let mut b = backed().await;
+        std::fs::write(b.path("a.txt"), "one two").unwrap();
+        EditFile
+            .call(json!({"path": "a.txt", "old": "two", "new": "2"}), &b.ctx)
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read_to_string(b.path("a.txt")).unwrap(), "one 2");
+
+        assert_eq!(b.restore().await, vec![b.path("a.txt")]);
+        assert_eq!(std::fs::read_to_string(b.path("a.txt")).unwrap(), "one two");
+    }
+
+    #[tokio::test]
+    async fn edit_without_single_match_skips_backup() {
+        let mut b = backed().await;
+        std::fs::write(b.path("a.txt"), "x x").unwrap();
+        for old in ["y", "x"] {
+            let err = EditFile
+                .call(json!({"path": "a.txt", "old": old, "new": "z"}), &b.ctx)
+                .await
+                .unwrap_err();
+            assert!(matches!(err, ToolError::InvalidArgs(_)), "{old}");
+        }
+
+        assert!(b.restore().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn read_does_not_back_up() {
+        let mut b = backed().await;
+        std::fs::write(b.path("a.txt"), "x").unwrap();
+        ReadFile
+            .call(json!({"path": "a.txt"}), &b.ctx)
+            .await
+            .unwrap();
+
+        assert!(b.restore().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn backup_failure_leaves_file_untouched() {
+        let b = backed().await;
+        std::fs::write(b.path("a.txt"), "one two").unwrap();
+        b.store.close().await;
+
+        let err = WriteFile
+            .call(json!({"path": "d/e.txt", "content": "x"}), &b.ctx)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, ToolError::Backup(SessionError::Db(_))));
+        assert!(err.to_string().starts_with("backup failed: "), "{err}");
+        assert!(!b.path("d").exists());
+
+        let err = EditFile
+            .call(json!({"path": "a.txt", "old": "two", "new": "2"}), &b.ctx)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, ToolError::Backup(_)));
+        assert_eq!(std::fs::read_to_string(b.path("a.txt")).unwrap(), "one two");
     }
 }

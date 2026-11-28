@@ -15,6 +15,7 @@ class App <<struct>> {
   -popup: Option<Popup>
   -flash: Option<Flash>
   -last_ctrl_c: Option<Instant>
+  -last_esc: Option<Instant>
   -files: HashMap<PathBuf, Vec<String>>
   +new(launch_dir: PathBuf) -> App
   +update(&mut self, event: AppEvent, now: Instant) -> Vec<Effect>
@@ -74,10 +75,11 @@ enum Notice {
   {field} TurnFailed(String)
   TurnCancelled
   {field} CompactionFailed(String)
+  {field} Rewound(Vec<PathBuf>)
 }
 
 enum Block {
-  {field} User(String)
+  User { text: String, index: Option<usize> }
   {field} Assistant(String)
   Tool { call: ToolCall, result: Option<ToolResult> }
   {field} Compaction(String)
@@ -94,6 +96,7 @@ enum Pending {
   Open { tab: TabId }
   Send { tab: TabId, text: String }
   History { tab: TabId, upto: u64 }
+  Rewind { tab: TabId, mode: RewindMode }
   List
   Cancel
   Close
@@ -129,6 +132,7 @@ enum Popup {
   Files { matches: Vec<MatchIndices> }
   Commands { selected: usize }
   {field} Sessions(Picker)
+  {field} Rewind(RewindPicker)
   {field} Confirm(Confirm)
   Help
 }
@@ -138,6 +142,12 @@ class Picker <<struct>> {
   +all: bool
   +query: String
   +selected: usize
+}
+
+class RewindPicker <<struct>> {
+  {field} +items: Vec<(usize, String)> (index in history, first line)
+  +selected: usize
+  +mode: RewindMode
 }
 
 enum Action {
@@ -150,6 +160,7 @@ enum Action {
   NextTab
   {field} GoTab(usize)
   Sessions
+  Rewind
   Help
   CtrlC
   PageUp
@@ -204,6 +215,7 @@ PreviewItem *-- PreviewKind
 PreviewKind *-- Notice
 Anchored *-- Notice
 Popup *-- Picker
+Popup *-- RewindPicker
 Block *-- Notice
 Tab ..> feed
 feed ..> Block

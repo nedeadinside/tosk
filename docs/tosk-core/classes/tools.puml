@@ -20,6 +20,7 @@ interface "Tool: Send + Sync" as Tool <<trait, async_trait>> {
 class ToolContext <<struct>> {
   +workspace: PathBuf
   +cancel: CancellationToken
+  +backups: Option<Backups>
 }
 
 enum ToolError <<thiserror>> {
@@ -27,6 +28,7 @@ enum ToolError <<thiserror>> {
   {field} Io(std::io::Error)
   Timeout
   Cancelled
+  {field} Backup(SessionError)
 }
 
 class ReadFile <<struct>>
@@ -43,6 +45,7 @@ class SkillTool <<struct>> {
   +{static} new(dirs: Dirs) -> Self
 }
 class Dirs <<config>>
+class Backups <<session>>
 
 class ToolsSettings <<config>>
 class ToolSpec <<types>>
@@ -64,5 +67,8 @@ ToolRegistry ..> ToolResult
 Tool ..> ToolSpec
 Tool ..> ToolError
 ToolRegistry ..> ToolCall
+ToolContext o-- Backups
+WriteFile ..> Backups : save before write
+EditFile ..> Backups : save before write
 
 @enduml

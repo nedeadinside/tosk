@@ -7,13 +7,13 @@ use tokio::sync::{mpsc, oneshot};
 use tokio::task::{self, JoinError, JoinSet};
 use tokio_util::sync::CancellationToken;
 
-use crate::agent::{Agent, AgentDeps, AgentHandle, RunRequest};
+use crate::agent::{Agent, AgentDeps, AgentHandle, RewindRequest, RunRequest};
 use crate::config::{ConfigError, Dirs, Settings};
 use crate::llm::{LlmClient, LlmError};
 use crate::prompts::{PromptError, Prompts};
 use crate::session::{Session, SessionError, SessionStore};
 use crate::tools::ToolRegistry;
-use crate::types::{Event, EventKind, Message, SessionId, SessionInfo};
+use crate::types::{Event, EventKind, Message, RewindMode, Rewound, SessionId, SessionInfo};
 
 const CONTROL_CAPACITY: usize = 64;
 
@@ -75,12 +75,24 @@ enum Command {
         result: Result<(Session, String), SessionError>,
         reply: Reply<SessionId>,
     },
+    Rewind {
+        id: SessionId,
+        index: usize,
+        mode: RewindMode,
+        reply: Reply<Rewound>,
+    },
+    Rewound {
+        id: SessionId,
+        result: Result<Rewound, RuntimeError>,
+        reply: Reply<Rewound>,
+    },
 }
 
 enum SessionState {
     Loading,
     Idle(AgentHandle),
     Running(AgentHandle, CancellationToken),
+    Rewinding(AgentHandle),
     Closing(Option<Reply<()>>),
 }
 
@@ -196,6 +208,27 @@ impl Runtime {
         self.call(|reply| Command::Close { id, reply }).await
     }
 
+    /// Rolls an idle session back to one of its user messages.
+    ///
+    /// - `id`: session id.
+    /// - `index`: position of the user message in `history`.
+    /// - `mode`: what to roll back.
+    /// - returns: `Rewound` or `RuntimeError`.
+    pub async fn rewind(
+        &self,
+        id: SessionId,
+        index: usize,
+        mode: RewindMode,
+    ) -> Result<Rewound, RuntimeError> {
+        self.call(|reply| Command::Rewind {
+            id,
+            index,
+            mode,
+            reply,
+        })
+        .await
+    }
+
     /// Lists all stored sessions, most recently active first.
     ///
     /// - returns: `SessionInfo` list or `RuntimeError`.
@@ -295,6 +328,13 @@ impl RuntimeActor {
                 self.begin_shutdown();
             }
             Command::Loaded { id, result, reply } => self.loaded(id, result, reply),
+            Command::Rewind {
+                id,
+                index,
+                mode,
+                reply,
+            } => self.rewind(id, index, mode, reply),
+            Command::Rewound { id, result, reply } => self.rewound(id, result, reply),
         }
     }
 
@@ -335,7 +375,9 @@ impl RuntimeActor {
             return;
         }
         match self.sessions.get(&id) {
-            Some(SessionState::Idle(_) | SessionState::Running(..)) => {
+            Some(
+                SessionState::Idle(_) | SessionState::Running(..) | SessionState::Rewinding(_),
+            ) => {
                 let _ = reply.send(Ok(id));
             }
             Some(SessionState::Loading | SessionState::Closing(_)) => {
@@ -405,6 +447,70 @@ impl RuntimeActor {
         Ok(())
     }
 
+    /// Starts a rewind in an idle session and answers the caller when the agent replies.
+    ///
+    /// - `id`: session id.
+    /// - `index`: position of the user message in `history`.
+    /// - `mode`: what to roll back.
+    /// - `reply`: caller reply sender.
+    fn rewind(&mut self, id: SessionId, index: usize, mode: RewindMode, reply: Reply<Rewound>) {
+        if self.shutting_down {
+            let _ = reply.send(Err(RuntimeError::ShuttingDown));
+            return;
+        }
+        let Some(state) = self.sessions.get_mut(&id) else {
+            let _ = reply.send(Err(RuntimeError::NotActive));
+            return;
+        };
+        let SessionState::Idle(handle) = state else {
+            let _ = reply.send(Err(RuntimeError::Busy));
+            return;
+        };
+        let Some(control) = self.loaded.upgrade() else {
+            let _ = reply.send(Err(RuntimeError::ShuttingDown));
+            return;
+        };
+        let (agent_reply, agent_result) = oneshot::channel();
+        let request = RewindRequest {
+            index,
+            mode,
+            reply: agent_reply,
+        };
+        if handle.rewind(request).is_err() {
+            self.sessions.remove(&id);
+            self.task_ids.retain(|_, session| *session != id);
+            let _ = reply.send(Err(RuntimeError::NotActive));
+            return;
+        }
+        *state = SessionState::Rewinding(handle.clone());
+        tokio::spawn(async move {
+            let result = match agent_result.await {
+                Ok(result) => result.map_err(RuntimeError::Session),
+                Err(_) => Err(RuntimeError::NotActive),
+            };
+            let _ = control.send(Command::Rewound { id, result, reply }).await;
+        });
+    }
+
+    /// Makes a rewinding session idle again and answers the rewind caller.
+    ///
+    /// - `id`: session id.
+    /// - `result`: rewind result from the agent.
+    /// - `reply`: caller reply sender.
+    fn rewound(
+        &mut self,
+        id: SessionId,
+        result: Result<Rewound, RuntimeError>,
+        reply: Reply<Rewound>,
+    ) {
+        if let Some(state) = self.sessions.get_mut(&id)
+            && let SessionState::Rewinding(handle) = state
+        {
+            *state = SessionState::Idle(handle.clone());
+        }
+        let _ = reply.send(result);
+    }
+
     /// Cancels the running turn of a session.
     ///
     /// - `id`: session id.
@@ -453,7 +559,9 @@ impl RuntimeActor {
         self.shutting_down = true;
         for state in self.sessions.values_mut() {
             match state {
-                SessionState::Idle(_) => *state = SessionState::Closing(None),
+                SessionState::Idle(_) | SessionState::Rewinding(_) => {
+                    *state = SessionState::Closing(None)
+                }
                 SessionState::Running(_, cancel) => {
                     cancel.cancel();
                     *state = SessionState::Closing(None);
@@ -496,7 +604,9 @@ impl RuntimeActor {
                 let _ = reply.send(Ok(()));
             }
             Some(SessionState::Closing(None)) | None => {}
-            Some(SessionState::Idle(_) | SessionState::Running(..)) => {
+            Some(
+                SessionState::Idle(_) | SessionState::Running(..) | SessionState::Rewinding(_),
+            ) => {
                 let event = Event {
                     session_id: id,
                     kind: EventKind::TurnFailed(reason.into()),
@@ -591,6 +701,17 @@ mod tests {
 
         async fn send(&self, id: SessionId, text: &str) -> Result<(), RuntimeError> {
             timeout(WAIT, self.runtime.send(id, text.into()))
+                .await
+                .unwrap()
+        }
+
+        async fn rewind(
+            &self,
+            id: SessionId,
+            index: usize,
+            mode: RewindMode,
+        ) -> Result<Rewound, RuntimeError> {
+            timeout(WAIT, self.runtime.rewind(id, index, mode))
                 .await
                 .unwrap()
         }
@@ -1103,5 +1224,234 @@ mod tests {
         drop(runtime);
         timeout(WAIT, drain).await.unwrap().unwrap();
         assert!(timeout(WAIT, events.recv()).await.unwrap().is_none());
+    }
+
+    fn contents(request: &serde_json::Value) -> Vec<String> {
+        request["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|m| m["content"].as_str().map(str::to_string))
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn rewind_then_send_continues_with_shorter_history() {
+        let call = crate::types::ToolCall {
+            id: "c1".into(),
+            name: "write_file".into(),
+            args: serde_json::json!({"path": "a.txt", "content": "new"}),
+        };
+        let mock = MockLlm::start(vec![
+            MockReply::Text("first".into()),
+            MockReply::ToolCalls(vec![call]),
+            MockReply::Text("written".into()),
+            MockReply::Text("again".into()),
+        ])
+        .await;
+        let mut h = harness(&mock).await;
+        let path = std::fs::canonicalize(&h.workspace).unwrap().join("a.txt");
+        std::fs::write(&path, "old").unwrap();
+        let id = h.create().await;
+        h.send(id, "one").await.unwrap();
+        h.turn(id).await;
+        h.send(id, "two").await.unwrap();
+        h.turn(id).await;
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "new");
+
+        let rewound = h.rewind(id, 2, RewindMode::All).await.unwrap();
+
+        assert_eq!(
+            rewound,
+            Rewound {
+                text: "two".into(),
+                files: vec![path.clone()],
+            }
+        );
+        let events = h.wait_for(|e| e.kind == EventKind::Rewound).await;
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].session_id, id);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "old");
+        let history = timeout(WAIT, h.runtime.history(id)).await.unwrap().unwrap();
+        assert_eq!(history.len(), 2);
+
+        h.send(id, "three").await.unwrap();
+        let events = h.turn(id).await;
+        assert_eq!(chunks(&events), "again");
+        let requests = mock.requests();
+        assert_eq!(requests.len(), 4);
+        let sent = contents(&requests[3]);
+        assert_eq!(&sent[1..], ["one", "first", "three"]);
+        h.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn rewind_invalid_index_keeps_session_idle() {
+        let mock = MockLlm::start(vec![]).await;
+        let mut h = harness(&mock).await;
+        let id = h.create().await;
+        h.send(id, "hi").await.unwrap();
+        h.turn(id).await;
+
+        for index in [1, 5] {
+            let result = h.rewind(id, index, RewindMode::All).await;
+            assert!(
+                matches!(
+                    result,
+                    Err(RuntimeError::Session(SessionError::InvalidIndex))
+                ),
+                "{result:?}"
+            );
+        }
+        h.send(id, "again").await.unwrap();
+        assert_eq!(h.turn(id).await.last(), Some(&EventKind::TurnFinished));
+        h.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn rewind_while_running_is_busy() {
+        let mock = MockLlm::start(vec![MockReply::Hang]).await;
+        let mut h = harness(&mock).await;
+        let id = h.create().await;
+        h.send(id, "wait").await.unwrap();
+        wait_requests(&mock, 1).await;
+
+        let result = h.rewind(id, 0, RewindMode::All).await;
+        assert!(matches!(result, Err(RuntimeError::Busy)));
+        timeout(WAIT, h.runtime.cancel(id)).await.unwrap().unwrap();
+        assert_eq!(h.turn(id).await, vec![EventKind::TurnCancelled]);
+        h.rewind(id, 0, RewindMode::All).await.unwrap();
+        h.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn rewind_while_loading_is_busy() {
+        let mock = MockLlm::start(vec![]).await;
+        let mut h = harness(&mock).await;
+        let id = h.create().await;
+        h.send(id, "hi").await.unwrap();
+        h.turn(id).await;
+        timeout(WAIT, h.runtime.close(id)).await.unwrap().unwrap();
+
+        let (opened, rewound) = timeout(WAIT, async {
+            tokio::join!(h.runtime.open(id), h.runtime.rewind(id, 0, RewindMode::All))
+        })
+        .await
+        .unwrap();
+
+        assert_eq!(opened.unwrap(), id);
+        assert!(matches!(rewound, Err(RuntimeError::Busy)), "{rewound:?}");
+        h.rewind(id, 0, RewindMode::All).await.unwrap();
+        h.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn send_and_rewind_while_rewinding_are_busy() {
+        let mock = MockLlm::start(vec![]).await;
+        let mut h = harness(&mock).await;
+        let id = h.create().await;
+        h.send(id, "hi").await.unwrap();
+        h.turn(id).await;
+
+        let (first, second, sent) = timeout(WAIT, async {
+            tokio::join!(
+                h.runtime.rewind(id, 0, RewindMode::Files),
+                h.runtime.rewind(id, 0, RewindMode::All),
+                h.runtime.send(id, "x".into())
+            )
+        })
+        .await
+        .unwrap();
+
+        assert_eq!(first.unwrap().text, "hi");
+        assert!(matches!(second, Err(RuntimeError::Busy)), "{second:?}");
+        assert!(matches!(sent, Err(RuntimeError::Busy)), "{sent:?}");
+        assert_eq!(
+            timeout(WAIT, h.runtime.open(id)).await.unwrap().unwrap(),
+            id
+        );
+        h.rewind(id, 0, RewindMode::All).await.unwrap();
+        h.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn rewind_unknown_or_closed_session_is_not_active() {
+        let mock = MockLlm::start(vec![]).await;
+        let mut h = harness(&mock).await;
+        let unknown = h.rewind(SessionId::new(), 0, RewindMode::All).await;
+        assert!(matches!(unknown, Err(RuntimeError::NotActive)));
+
+        let id = h.create().await;
+        h.send(id, "hi").await.unwrap();
+        h.turn(id).await;
+        timeout(WAIT, h.runtime.close(id)).await.unwrap().unwrap();
+        let closed = h.rewind(id, 0, RewindMode::All).await;
+        assert!(matches!(closed, Err(RuntimeError::NotActive)));
+        let history = timeout(WAIT, h.runtime.history(id)).await.unwrap().unwrap();
+        assert_eq!(history.len(), 2);
+        h.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn close_during_rewind_finishes_rewind_then_closes() {
+        let mock = MockLlm::start(vec![]).await;
+        let mut h = harness(&mock).await;
+        let id = h.create().await;
+        h.send(id, "hi").await.unwrap();
+        h.turn(id).await;
+
+        let (rewound, closed) = timeout(WAIT, async {
+            tokio::join!(
+                h.runtime.rewind(id, 0, RewindMode::All),
+                h.runtime.close(id)
+            )
+        })
+        .await
+        .unwrap();
+
+        assert_eq!(rewound.unwrap().text, "hi");
+        closed.unwrap();
+        h.wait_for(|e| e.session_id == id && e.kind == EventKind::Rewound)
+            .await;
+        assert!(matches!(
+            h.send(id, "x").await,
+            Err(RuntimeError::NotActive)
+        ));
+        let history = timeout(WAIT, h.runtime.history(id)).await.unwrap().unwrap();
+        assert!(history.is_empty());
+        h.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn shutdown_during_rewind_finishes_rewind() {
+        let mock = MockLlm::start(vec![]).await;
+        let mut h = harness(&mock).await;
+        let id = h.create().await;
+        h.send(id, "hi").await.unwrap();
+        h.turn(id).await;
+
+        let (rewound, ()) = timeout(WAIT, async {
+            tokio::join!(
+                h.runtime.rewind(id, 0, RewindMode::All),
+                h.runtime.shutdown()
+            )
+        })
+        .await
+        .unwrap();
+
+        assert!(
+            matches!(rewound, Ok(_) | Err(RuntimeError::ShuttingDown)),
+            "{rewound:?}"
+        );
+        let after = h.rewind(id, 0, RewindMode::All).await;
+        assert!(matches!(after, Err(RuntimeError::ShuttingDown)));
+        let store = Arc::new(
+            timeout(WAIT, SessionStore::open(&settings(&h.dir, &mock).session))
+                .await
+                .unwrap()
+                .unwrap(),
+        );
+        assert!(store.messages(id).await.unwrap().is_empty());
+        store.close().await;
     }
 }

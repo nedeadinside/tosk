@@ -17,6 +17,7 @@ Opening --> Idle : open ok\n/ session/history
 Opening --> [*] : NotFound, InvalidWorkspace,\nBusy 25 times / flash
 Idle --> Running : send ok,\nany session event
 Running --> Idle : turn_*\n/ session/history upto
+Idle --> Idle : rewound\n/ session/history upto
 Idle --> Disconnected : connection lost
 Running --> Disconnected : connection lost
 Creating --> Draft : connection lost

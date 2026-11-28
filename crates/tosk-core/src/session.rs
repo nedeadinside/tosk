@@ -1,3 +1,4 @@
+use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -10,19 +11,20 @@ use tokio_util::sync::CancellationToken;
 use crate::config::SessionSettings;
 use crate::llm::{ChatChunk, ChatRequest, LlmClient, LlmError};
 use crate::prompts::Prompts;
-use crate::types::{Message, SessionId, SessionInfo, ToolSpec};
+use crate::types::{Message, RewindMode, Rewound, SessionId, SessionInfo, ToolSpec};
 
 const READER_CONNECTIONS: u32 = 4;
 
 const TITLE_CHARS: usize = 100;
 
-const SCHEMA: [&str; 3] = [
+const SCHEMA: [&str; 4] = [
     "CREATE TABLE IF NOT EXISTS sessions (id TEXT PRIMARY KEY, workspace TEXT NOT NULL, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL)",
     "CREATE TABLE IF NOT EXISTS messages (id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT NOT NULL REFERENCES sessions(id), kind TEXT NOT NULL, body TEXT NOT NULL)",
     "CREATE INDEX IF NOT EXISTS messages_session_id ON messages (session_id, id)",
+    "CREATE TABLE IF NOT EXISTS file_backups (session_id TEXT NOT NULL REFERENCES sessions(id), message_id INTEGER NOT NULL, path TEXT NOT NULL, content BLOB, PRIMARY KEY (session_id, message_id, path))",
 ];
 
-const SCHEMA_VERSION: i64 = 1;
+const SCHEMA_VERSION: i64 = 2;
 
 const SELECT_SESSIONS_TABLE: &str =
     "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'sessions'";
@@ -48,6 +50,18 @@ const SELECT_HISTORY: &str = "SELECT body FROM messages WHERE session_id = ? AND
 
 const SELECT_MESSAGES: &str = "SELECT body FROM messages WHERE session_id = ? ORDER BY id";
 
+const SELECT_KINDS: &str = "SELECT id, kind FROM messages WHERE session_id = ? ORDER BY id";
+
+const SELECT_BODY: &str = "SELECT body FROM messages WHERE id = ?";
+
+const INSERT_BACKUP: &str = "INSERT OR IGNORE INTO file_backups (session_id, message_id, path, content) VALUES (?, ?, ?, ?)";
+
+const SELECT_BACKUPS: &str = "SELECT path, content, MIN(message_id) FROM file_backups WHERE session_id = ? AND message_id >= ? GROUP BY path ORDER BY path";
+
+const DELETE_MESSAGES: &str = "DELETE FROM messages WHERE session_id = ? AND id >= ?";
+
+const DELETE_BACKUPS: &str = "DELETE FROM file_backups WHERE session_id = ? AND message_id >= ?";
+
 const SELECT_SESSIONS: &str = "SELECT s.id, s.workspace, (SELECT json_extract(body, '$.text') FROM messages WHERE session_id = s.id AND kind = 'user' ORDER BY id LIMIT 1), s.created_at, s.updated_at FROM sessions s LEFT JOIN (SELECT session_id, MAX(id) AS last_id FROM messages GROUP BY session_id) m ON m.session_id = s.id ORDER BY m.last_id IS NULL, m.last_id DESC, s.created_at DESC, s.id";
 
 #[derive(Debug)]
@@ -65,6 +79,13 @@ pub struct Session {
     store: Arc<SessionStore>,
 }
 
+#[derive(Debug, Clone)]
+pub struct Backups {
+    store: Arc<SessionStore>,
+    session: SessionId,
+    message: i64,
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum SessionError {
     #[error("session not found")]
@@ -75,6 +96,10 @@ pub enum SessionError {
     Db(#[from] sqlx::Error),
     #[error("session llm: {0}")]
     Llm(#[from] LlmError),
+    #[error("session io: {0}")]
+    Io(#[from] io::Error),
+    #[error("invalid message index")]
+    InvalidIndex,
 }
 
 impl SessionStore {
@@ -235,17 +260,18 @@ impl Session {
     /// Appends a message to the session history.
     ///
     /// - `msg`: message to store.
-    /// - returns: unit or `SessionError`.
-    pub async fn append(&mut self, msg: Message) -> Result<(), SessionError> {
+    /// - returns: `messages.id` of the stored message or `SessionError`.
+    pub async fn append(&mut self, msg: Message) -> Result<i64, SessionError> {
         let (kind, body) = encode(&msg)?;
         let id = self.id.to_string();
         let mut tx = self.store.writer.begin().await?;
-        sqlx::query(INSERT_MESSAGE)
+        let message = sqlx::query(INSERT_MESSAGE)
             .bind(&id)
             .bind(kind)
             .bind(body)
             .execute(&mut *tx)
-            .await?;
+            .await?
+            .last_insert_rowid();
         sqlx::query(UPDATE_SESSION_TIME)
             .bind(now())
             .bind(&id)
@@ -253,7 +279,7 @@ impl Session {
             .await?;
         tx.commit().await?;
         self.tokens = Self::next_tokens(self.tokens, &msg);
-        Ok(())
+        Ok(message)
     }
 
     /// Reads the session history starting from the last compaction.
@@ -267,6 +293,94 @@ impl Session {
             .fetch_all(&self.store.reader)
             .await?;
         rows.iter().map(|body| decode(body)).collect()
+    }
+
+    /// Returns the file backups of the turn started by a user message.
+    ///
+    /// - `message`: `messages.id` of the user message of the turn.
+    /// - returns: `Backups`.
+    pub fn backups(&self, message: i64) -> Backups {
+        Backups {
+            store: self.store.clone(),
+            session: self.id,
+            message,
+        }
+    }
+
+    /// Rolls the session back to a user message, restoring files and deleting later messages by mode.
+    ///
+    /// - `index`: position of the user message among all stored messages.
+    /// - `mode`: what to roll back.
+    /// - returns: `Rewound` or `SessionError`.
+    pub async fn rewind(
+        &mut self,
+        index: usize,
+        mode: RewindMode,
+    ) -> Result<Rewound, SessionError> {
+        let (target, text) = self.target(index).await?;
+        let id = self.id.to_string();
+        let mut files = Vec::new();
+        if mode != RewindMode::Conversation {
+            let rows: Vec<(String, Option<Vec<u8>>, i64)> = sqlx::query_as(SELECT_BACKUPS)
+                .bind(&id)
+                .bind(target)
+                .fetch_all(&self.store.reader)
+                .await?;
+            for (path, content, _) in rows {
+                let path = PathBuf::from(path);
+                restore(&path, content.as_deref()).await?;
+                files.push(path);
+            }
+        }
+        let mut tx = self.store.writer.begin().await?;
+        if mode != RewindMode::Files {
+            sqlx::query(DELETE_MESSAGES)
+                .bind(&id)
+                .bind(target)
+                .execute(&mut *tx)
+                .await?;
+            sqlx::query(UPDATE_SESSION_TIME)
+                .bind(now())
+                .bind(&id)
+                .execute(&mut *tx)
+                .await?;
+        }
+        sqlx::query(DELETE_BACKUPS)
+            .bind(&id)
+            .bind(target)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        if mode != RewindMode::Files {
+            self.tokens = Self::count_tokens(&self.history().await?);
+        }
+        Ok(Rewound { text, files })
+    }
+
+    /// Finds the user message a rewind goes back to.
+    ///
+    /// - `index`: position of the message among all stored messages.
+    /// - returns: `messages.id` and text of the message, or `SessionError::InvalidIndex`.
+    async fn target(&self, index: usize) -> Result<(i64, String), SessionError> {
+        let rows: Vec<(i64, String)> = sqlx::query_as(SELECT_KINDS)
+            .bind(self.id.to_string())
+            .fetch_all(&self.store.reader)
+            .await?;
+        let Some((target, kind)) = rows.get(index) else {
+            return Err(SessionError::InvalidIndex);
+        };
+        let repeated = index > 0 && rows[index - 1].1 == "compaction";
+        if kind != "user" || repeated {
+            return Err(SessionError::InvalidIndex);
+        }
+        let body: String = sqlx::query_scalar(SELECT_BODY)
+            .bind(target)
+            .fetch_one(&self.store.reader)
+            .await?;
+        match decode(&body)? {
+            Message::User { text } => Ok((*target, text)),
+            _ => Err(SessionError::InvalidIndex),
+        }
     }
 
     /// Checks whether the session exceeds the compaction threshold.
@@ -393,6 +507,31 @@ impl Session {
     }
 }
 
+impl Backups {
+    /// Stores the current content of a file unless this turn already backed it up.
+    ///
+    /// - `path`: absolute path of the file.
+    /// - returns: unit or `SessionError`.
+    pub async fn save(&self, path: &Path) -> Result<(), SessionError> {
+        let name = path
+            .to_str()
+            .ok_or_else(|| io::Error::new(ErrorKind::InvalidInput, "path is not valid UTF-8"))?;
+        let content = match tokio::fs::read(path).await {
+            Ok(bytes) => Some(bytes),
+            Err(e) if e.kind() == ErrorKind::NotFound => None,
+            Err(e) => return Err(e.into()),
+        };
+        sqlx::query(INSERT_BACKUP)
+            .bind(self.session.to_string())
+            .bind(self.message)
+            .bind(name)
+            .bind(content)
+            .execute(&self.store.writer)
+            .await?;
+        Ok(())
+    }
+}
+
 /// Brings the database schema to the current version.
 ///
 /// - `writer`: writer pool of the session database.
@@ -479,6 +618,26 @@ async fn is_dir(path: &Path) -> bool {
         .await
         .map(|m| m.is_dir())
         .unwrap_or(false)
+}
+
+/// Writes a backed up file back, or removes it if it did not exist.
+///
+/// - `path`: absolute path of the file.
+/// - `content`: file content, or `None` to remove the file.
+/// - returns: unit or io error.
+async fn restore(path: &Path, content: Option<&[u8]>) -> io::Result<()> {
+    match content {
+        Some(bytes) => {
+            if let Some(parent) = path.parent() {
+                tokio::fs::create_dir_all(parent).await?;
+            }
+            tokio::fs::write(path, bytes).await
+        }
+        None => match tokio::fs::remove_file(path).await {
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
+            result => result,
+        },
+    }
 }
 
 #[cfg(test)]
@@ -595,6 +754,7 @@ mod tests {
     fn session_types_are_send_and_sync() {
         assert_send_sync::<Session>();
         assert_send_sync::<SessionStore>();
+        assert_send_sync::<Backups>();
     }
 
     #[tokio::test]
@@ -1375,5 +1535,394 @@ mod tests {
         ];
         let title = list_title(&f, &messages).await;
         assert_eq!(title.as_deref(), Some("first question"));
+    }
+
+    async fn backup_rows(f: &Fixture, id: SessionId) -> Vec<(i64, String, Option<Vec<u8>>)> {
+        sqlx::query_as(
+            "SELECT message_id, path, content FROM file_backups WHERE session_id = ? ORDER BY message_id, path",
+        )
+        .bind(id.to_string())
+        .fetch_all(&f.store.reader)
+        .await
+        .unwrap()
+    }
+
+    fn ws_file(f: &Fixture, name: &str) -> PathBuf {
+        std::fs::canonicalize(&f.workspace).unwrap().join(name)
+    }
+
+    #[tokio::test]
+    async fn append_returns_increasing_message_ids() {
+        let f = fixture().await;
+        let mut session = f.session().await;
+        let first = session.append(user("a")).await.unwrap();
+        let second = session.append(assistant("b", None)).await.unwrap();
+        assert!(second > first);
+        let ids: Vec<i64> =
+            sqlx::query_scalar("SELECT id FROM messages WHERE session_id = ? ORDER BY id")
+                .bind(session.id().to_string())
+                .fetch_all(&f.store.reader)
+                .await
+                .unwrap();
+        assert_eq!(ids, vec![first, second]);
+    }
+
+    #[tokio::test]
+    async fn backup_is_saved_once_per_path_per_turn() {
+        let f = fixture().await;
+        let mut session = f.session().await;
+        let first = session.append(user("one")).await.unwrap();
+        let path = ws_file(&f, "a.txt");
+        std::fs::write(&path, "v0").unwrap();
+        let backups = session.backups(first);
+        backups.save(&path).await.unwrap();
+        std::fs::write(&path, "v1").unwrap();
+        backups.save(&path).await.unwrap();
+        let second = session.append(user("two")).await.unwrap();
+        session.backups(second).save(&path).await.unwrap();
+
+        let path_text = path.to_str().unwrap().to_string();
+        assert_eq!(
+            backup_rows(&f, session.id()).await,
+            vec![
+                (first, path_text.clone(), Some(b"v0".to_vec())),
+                (second, path_text, Some(b"v1".to_vec())),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn backup_of_missing_file_is_null() {
+        let f = fixture().await;
+        let mut session = f.session().await;
+        let message = session.append(user("one")).await.unwrap();
+        let path = ws_file(&f, "new.txt");
+        session.backups(message).save(&path).await.unwrap();
+        assert_eq!(
+            backup_rows(&f, session.id()).await,
+            vec![(message, path.to_str().unwrap().to_string(), None)]
+        );
+    }
+
+    #[tokio::test]
+    async fn backup_of_non_utf8_path_fails() {
+        use std::os::unix::ffi::OsStrExt;
+        let f = fixture().await;
+        let mut session = f.session().await;
+        let message = session.append(user("one")).await.unwrap();
+        let path = f
+            .workspace
+            .join(std::ffi::OsStr::from_bytes(b"bad\xff.txt"));
+        let err = session.backups(message).save(&path).await.unwrap_err();
+        assert!(matches!(err, SessionError::Io(e) if e.kind() == ErrorKind::InvalidInput));
+        assert!(backup_rows(&f, session.id()).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn rewind_restores_earliest_backup_across_turns() {
+        let f = fixture().await;
+        let mut session = f.session().await;
+        let path = ws_file(&f, "a.txt");
+        std::fs::write(&path, "v0").unwrap();
+        let first = session.append(user("one")).await.unwrap();
+        session.backups(first).save(&path).await.unwrap();
+        std::fs::write(&path, "v1").unwrap();
+        session.append(assistant("did one", None)).await.unwrap();
+        let second = session.append(user("two")).await.unwrap();
+        session.backups(second).save(&path).await.unwrap();
+        std::fs::write(&path, "v2").unwrap();
+        session.append(assistant("did two", None)).await.unwrap();
+
+        let rewound = session.rewind(2, RewindMode::All).await.unwrap();
+        assert_eq!(
+            rewound,
+            Rewound {
+                text: "two".into(),
+                files: vec![path.clone()],
+            }
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "v1");
+        assert_eq!(
+            session.history().await.unwrap(),
+            vec![user("one"), assistant("did one", None)]
+        );
+
+        std::fs::write(&path, "v3").unwrap();
+        let rewound = session.rewind(0, RewindMode::All).await.unwrap();
+        assert_eq!(rewound.text, "one");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "v0");
+        assert!(session.history().await.unwrap().is_empty());
+        assert!(backup_rows(&f, session.id()).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn rewind_deletes_created_file_and_restores_nested() {
+        let f = fixture().await;
+        let mut session = f.session().await;
+        let message = session.append(user("make files")).await.unwrap();
+        let created = ws_file(&f, "new.txt");
+        let nested = ws_file(&f, "a/b/c.txt");
+        std::fs::create_dir_all(nested.parent().unwrap()).unwrap();
+        std::fs::write(&nested, "old").unwrap();
+        let backups = session.backups(message);
+        backups.save(&created).await.unwrap();
+        backups.save(&nested).await.unwrap();
+        std::fs::write(&created, "x").unwrap();
+        std::fs::remove_dir_all(ws_file(&f, "a")).unwrap();
+        let gone = ws_file(&f, "gone.txt");
+        backups.save(&gone).await.unwrap();
+
+        let rewound = session.rewind(0, RewindMode::Files).await.unwrap();
+
+        assert_eq!(
+            rewound.files,
+            vec![nested.clone(), gone.clone(), created.clone()]
+        );
+        assert!(!created.exists());
+        assert!(!gone.exists());
+        assert_eq!(std::fs::read_to_string(&nested).unwrap(), "old");
+    }
+
+    async fn two_turns_with_file(f: &Fixture) -> (Session, PathBuf) {
+        let mut session = f.session().await;
+        let path = ws_file(f, "a.txt");
+        std::fs::write(&path, "v0").unwrap();
+        session.append(user("one")).await.unwrap();
+        session.append(assistant("did one", None)).await.unwrap();
+        let second = session.append(user("two")).await.unwrap();
+        session.backups(second).save(&path).await.unwrap();
+        std::fs::write(&path, "v1").unwrap();
+        session.append(assistant("did two", None)).await.unwrap();
+        (session, path)
+    }
+
+    #[tokio::test]
+    async fn rewind_all_restores_files_and_deletes_messages() {
+        let f = fixture().await;
+        let (mut session, path) = two_turns_with_file(&f).await;
+        sqlx::query("UPDATE sessions SET updated_at = 0 WHERE id = ?")
+            .bind(session.id().to_string())
+            .execute(&f.store.writer)
+            .await
+            .unwrap();
+
+        let rewound = session.rewind(2, RewindMode::All).await.unwrap();
+
+        assert_eq!(rewound.text, "two");
+        assert_eq!(rewound.files, vec![path.clone()]);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "v0");
+        assert_eq!(f.row_count(session.id()).await, 2);
+        assert!(backup_rows(&f, session.id()).await.is_empty());
+        assert!(updated_at(&f.store, session.id()).await.1 > 0);
+        assert_eq!(
+            session.tokens(),
+            Session::count_tokens(&session.history().await.unwrap())
+        );
+    }
+
+    #[tokio::test]
+    async fn rewind_conversation_keeps_files() {
+        let f = fixture().await;
+        let (mut session, path) = two_turns_with_file(&f).await;
+
+        let rewound = session.rewind(2, RewindMode::Conversation).await.unwrap();
+
+        assert_eq!(
+            rewound,
+            Rewound {
+                text: "two".into(),
+                files: vec![],
+            }
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "v1");
+        assert_eq!(
+            session.history().await.unwrap(),
+            vec![user("one"), assistant("did one", None)]
+        );
+        assert!(backup_rows(&f, session.id()).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn rewind_files_keeps_messages() {
+        let f = fixture().await;
+        let (mut session, path) = two_turns_with_file(&f).await;
+        let tokens = session.tokens();
+
+        let rewound = session.rewind(2, RewindMode::Files).await.unwrap();
+
+        assert_eq!(rewound.text, "two");
+        assert_eq!(rewound.files, vec![path.clone()]);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "v0");
+        assert_eq!(f.row_count(session.id()).await, 4);
+        assert_eq!(session.tokens(), tokens);
+        assert!(backup_rows(&f, session.id()).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn rewind_keeps_earlier_backups() {
+        let f = fixture().await;
+        let mut session = f.session().await;
+        let path = ws_file(&f, "a.txt");
+        let first = session.append(user("one")).await.unwrap();
+        session.backups(first).save(&path).await.unwrap();
+        let second = session.append(user("two")).await.unwrap();
+        session.backups(second).save(&path).await.unwrap();
+
+        session.rewind(1, RewindMode::Conversation).await.unwrap();
+
+        assert_eq!(
+            backup_rows(&f, session.id()).await,
+            vec![(first, path.to_str().unwrap().to_string(), None)]
+        );
+    }
+
+    #[tokio::test]
+    async fn rewind_to_first_message_clears_title() {
+        let f = fixture().await;
+        let mut session = f.session().await;
+        append_all(&mut session, &[user("hello"), assistant("hi", None)]).await;
+
+        session.rewind(0, RewindMode::All).await.unwrap();
+
+        assert_eq!(session.tokens(), 0);
+        assert!(f.store.messages(session.id()).await.unwrap().is_empty());
+        let list = f.store.list().await.unwrap();
+        assert_eq!(list[0].id, session.id());
+        assert_eq!(list[0].title, None);
+    }
+
+    #[tokio::test]
+    async fn rewind_rejects_out_of_range_and_non_user_index() {
+        let f = fixture().await;
+        let mut session = f.session().await;
+        append_all(
+            &mut session,
+            &[user("one"), assistant("a", None), tool_result("c1", "x")],
+        )
+        .await;
+        for index in [1, 2, 3, 100] {
+            let err = session.rewind(index, RewindMode::All).await.unwrap_err();
+            assert!(matches!(err, SessionError::InvalidIndex), "{index}");
+        }
+        assert_eq!(f.row_count(session.id()).await, 3);
+    }
+
+    #[tokio::test]
+    async fn rewind_rejects_question_repeated_after_compaction() {
+        let f = fixture().await;
+        let mut session = f.session().await;
+        append_all(&mut session, &compactable()).await;
+        let mock = MockLlm::start(vec![MockReply::Text("the summary".into())]).await;
+        let llm = LlmClient::new(&mock.settings()).unwrap();
+        session
+            .compact(&llm, &f.prompts(), "sys", &[], CancellationToken::new())
+            .await
+            .unwrap();
+        session.append(user("after")).await.unwrap();
+
+        let err = session.rewind(7, RewindMode::All).await.unwrap_err();
+        assert!(matches!(err, SessionError::InvalidIndex));
+        assert_eq!(f.row_count(session.id()).await, 9);
+
+        let rewound = session.rewind(8, RewindMode::All).await.unwrap();
+        assert_eq!(rewound.text, "after");
+        let rewound = session.rewind(2, RewindMode::All).await.unwrap();
+        assert_eq!(rewound.text, "c".repeat(40));
+        assert_eq!(
+            session.history().await.unwrap(),
+            compactable()[..2].to_vec()
+        );
+        assert_eq!(session.tokens(), 120);
+    }
+
+    #[tokio::test]
+    async fn rewind_io_failure_leaves_db_untouched() {
+        let f = fixture().await;
+        let (mut session, path) = two_turns_with_file(&f).await;
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        let rows = backup_rows(&f, session.id()).await;
+
+        let err = session.rewind(2, RewindMode::All).await.unwrap_err();
+
+        assert!(matches!(err, SessionError::Io(_)));
+        assert!(err.to_string().starts_with("session io: "));
+        assert_eq!(f.row_count(session.id()).await, 4);
+        assert_eq!(backup_rows(&f, session.id()).await, rows);
+
+        std::fs::remove_dir(&path).unwrap();
+        session.rewind(2, RewindMode::All).await.unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "v0");
+    }
+
+    #[tokio::test]
+    async fn rewind_is_isolated_between_sessions() {
+        let f = fixture().await;
+        let mut a = f.session().await;
+        let mut b = f.session().await;
+        let path = ws_file(&f, "a.txt");
+        let first = a.append(user("a1")).await.unwrap();
+        a.backups(first).save(&path).await.unwrap();
+        b.append(user("b1")).await.unwrap();
+        std::fs::write(&path, "x").unwrap();
+
+        let rewound = b.rewind(0, RewindMode::All).await.unwrap();
+
+        assert!(rewound.files.is_empty());
+        assert!(path.exists());
+        assert_eq!(f.row_count(a.id()).await, 1);
+        assert_eq!(backup_rows(&f, a.id()).await.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn open_migrates_version_1_db() {
+        let dir = tempfile::tempdir().unwrap();
+        let settings = SessionSettings {
+            db_path: dir.path().join("tosk.db"),
+            busy_timeout: Duration::from_secs(5),
+            compaction_threshold: 0.5,
+        };
+        let options = SqliteConnectOptions::new()
+            .filename(&settings.db_path)
+            .create_if_missing(true);
+        let old = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(options)
+            .await
+            .unwrap();
+        for statement in &SCHEMA[..3] {
+            sqlx::query(statement).execute(&old).await.unwrap();
+        }
+        sqlx::query("PRAGMA user_version = 1")
+            .execute(&old)
+            .await
+            .unwrap();
+        let id = SessionId::new();
+        sqlx::query(INSERT_SESSION)
+            .bind(id.to_string())
+            .bind(dir.path().to_str().unwrap())
+            .bind(1234_i64)
+            .bind(1300_i64)
+            .execute(&old)
+            .await
+            .unwrap();
+        old.close().await;
+
+        let store = Arc::new(SessionStore::open(&settings).await.unwrap());
+        assert_eq!(user_version(&store.writer).await, 2);
+        assert_eq!(updated_at(&store, id).await, (1234, 1300));
+        let mut session = store.load(id).await.unwrap();
+        let message = session.append(user("hi")).await.unwrap();
+        session
+            .backups(message)
+            .save(&dir.path().join("a.txt"))
+            .await
+            .unwrap();
+        let backups: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM file_backups")
+            .fetch_one(&store.reader)
+            .await
+            .unwrap();
+        assert_eq!(backups, 1);
+        store.close().await;
     }
 }
