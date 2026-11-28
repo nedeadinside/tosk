@@ -189,6 +189,18 @@ impl Tab {
         }
     }
 
+    /// Marks the tab as cut off from `toskd`.
+    pub fn disconnect(&mut self) {
+        self.state = match (self.state, self.session) {
+            (TabState::Draft, _) | (TabState::Creating, None) => TabState::Draft,
+            _ => TabState::Disconnected,
+        };
+        self.running_since = None;
+        self.compacting = false;
+        self.retry_at = None;
+        self.open_retries = 0;
+    }
+
     /// Applies a session event.
     ///
     /// - `kind`: the event.

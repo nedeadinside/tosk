@@ -148,10 +148,9 @@ impl App {
                 self.files_listed(workspace, paths);
                 Vec::new()
             }
-            AppEvent::Resize
-            | AppEvent::Disconnected
-            | AppEvent::Connected
-            | AppEvent::ConnectFailed(_) => Vec::new(),
+            AppEvent::Disconnected => self.disconnect(now),
+            AppEvent::Connected => self.reconnected(),
+            AppEvent::Resize | AppEvent::ConnectFailed(_) => Vec::new(),
         }
     }
 
@@ -304,7 +303,7 @@ impl App {
             Action::CtrlC => return self.ctrl_c(now),
             Action::Yes => return self.confirm(),
             Action::Quit => return self.quit(),
-            Action::Sessions => return self.sessions(),
+            Action::Sessions => return self.sessions(now),
             Action::PopupPick => return self.pick(now),
             Action::PopupUp => self.popup_step(false),
             Action::PopupDown => self.popup_step(true),
@@ -863,6 +862,56 @@ impl App {
         }
     }
 
+    /// Handles the loss of the connection.
+    ///
+    /// - `now`: current time.
+    /// - returns: effects to run.
+    fn disconnect(&mut self, now: Instant) -> Vec<Effect> {
+        if !self.connected {
+            return Vec::new();
+        }
+        self.connected = false;
+        let mut lost = false;
+        for (_, pending) in std::mem::take(&mut self.pending) {
+            match pending {
+                Pending::Create { tab, text } => {
+                    if let Some(i) = self.index(tab) {
+                        self.tabs[i].unsend(&text);
+                    }
+                }
+                Pending::Send { tab, text, .. } => {
+                    if let Some(i) = self.index(tab) {
+                        self.tabs[i].unsend(&text);
+                    }
+                    lost = true;
+                }
+                _ => {}
+            }
+        }
+        for tab in &mut self.tabs {
+            if let Some(text) = tab.pending_text.take() {
+                tab.unsend(&text);
+                lost = true;
+            }
+            tab.disconnect();
+        }
+        if lost {
+            self.show("connection lost", false, now);
+        }
+        vec![Effect::Reconnect]
+    }
+
+    /// Reopens the tabs after the connection is back.
+    ///
+    /// - returns: effects to run.
+    fn reconnected(&mut self) -> Vec<Effect> {
+        self.connected = true;
+        let lost: Vec<usize> = (0..self.tabs.len())
+            .filter(|&i| self.tabs[i].state == TabState::Disconnected)
+            .collect();
+        lost.into_iter().flat_map(|i| self.open(i)).collect()
+    }
+
     /// Sends `session/open` for a tab.
     ///
     /// - `index`: tab index.
@@ -911,8 +960,13 @@ impl App {
 
     /// Opens the session picker.
     ///
+    /// - `now`: current time.
     /// - returns: effects to run.
-    fn sessions(&mut self) -> Vec<Effect> {
+    fn sessions(&mut self, now: Instant) -> Vec<Effect> {
+        if !self.connected {
+            self.show("not connected", false, now);
+            return Vec::new();
+        }
         self.popup = Some(Popup::Sessions(Picker::default()));
         vec![self.request(ClientRequest::List, Pending::List)]
     }
@@ -1068,6 +1122,10 @@ impl App {
         tab.title = info.title;
         self.tabs.push(tab);
         self.switch(self.tabs.len() - 1);
+        if !self.connected {
+            self.tab().state = TabState::Disconnected;
+            return Vec::new();
+        }
         self.open(self.current)
     }
 }
@@ -1786,5 +1844,173 @@ mod tests {
         app.update(key(KeyCode::Char('G'), KeyModifiers::SHIFT), now);
         assert_eq!(tab(&app).scroll, None);
         assert_eq!(tab(&app).cursor, Some(2));
+    }
+
+    fn is_reconnect(fx: &[Effect]) -> bool {
+        matches!(fx, [Effect::Reconnect])
+    }
+
+    #[test]
+    fn disconnect_marks_tabs() {
+        let mut app = app();
+        let now = Instant::now();
+        idle(&mut app, sid(1));
+        app.tabs[0].history = vec![user("old")];
+        app.tabs[0].set_text("draft");
+        let mut running_tab = Tab::new(50, PathBuf::from("/w"), TabState::Running);
+        running_tab.session = Some(sid(2));
+        running_tab.running_since = Some(now);
+        running_tab.compacting = true;
+        running_tab.push(PreviewKind::User("p".into()));
+        let mut opening = Tab::new(51, PathBuf::from("/w"), TabState::Opening);
+        opening.session = Some(sid(3));
+        opening.retry_at = Some(now);
+        app.tabs.push(running_tab);
+        app.tabs.push(opening);
+
+        let fx = app.update(AppEvent::Disconnected, now);
+        assert!(is_reconnect(&fx));
+        assert!(!app.connected());
+        for t in &app.tabs {
+            assert_eq!(t.state, TabState::Disconnected);
+            assert!(t.running_since.is_none() && !t.compacting && t.retry_at.is_none());
+        }
+        assert_eq!(app.tabs[0].history, vec![user("old")]);
+        assert_eq!(app.tabs[0].text(), "draft");
+        assert_eq!(app.tabs[1].preview.len(), 1);
+    }
+
+    #[test]
+    fn disconnect_creating_back_to_draft() {
+        let mut app = app();
+        let now = Instant::now();
+        send(&mut app, "hello", now);
+        assert_eq!(tab(&app).state, TabState::Creating);
+        app.update(AppEvent::Disconnected, now);
+        assert_eq!(tab(&app).state, TabState::Draft);
+        assert_eq!(tab(&app).text(), "hello");
+        assert!(tab(&app).preview.is_empty());
+    }
+
+    #[test]
+    fn disconnect_drops_pending() {
+        let mut app = app();
+        let now = Instant::now();
+        idle(&mut app, sid(1));
+        send(&mut app, "hi", now);
+        app.update(AppEvent::Disconnected, now);
+        assert_eq!(
+            flash_text(&app, now),
+            Some(("connection lost".into(), false))
+        );
+        assert_eq!(tab(&app).text(), "hi");
+        assert!(tab(&app).preview.is_empty());
+        let fx = app.update(ok(1, Value::Null), now);
+        assert!(fx.is_empty());
+        assert_eq!(tab(&app).state, TabState::Disconnected);
+        assert!(app.pending.is_empty());
+    }
+
+    #[test]
+    fn enter_while_disconnected() {
+        let mut app = app();
+        let now = Instant::now();
+        idle(&mut app, sid(1));
+        app.update(AppEvent::Disconnected, now);
+        typed(&mut app, "x");
+        let fx = app.update(enter(), now);
+        assert!(fx.is_empty());
+        assert_eq!(flash_text(&app, now), Some(("not connected".into(), false)));
+        assert_eq!(tab(&app).text(), "x");
+    }
+
+    #[test]
+    fn connected_reopens_tabs() {
+        let mut app = app();
+        let now = Instant::now();
+        idle(&mut app, sid(1));
+        app.update(AppEvent::Disconnected, now);
+        app.update(AppEvent::ConnectFailed("no".into()), now);
+        assert!(!app.connected());
+        let fx = app.update(AppEvent::Connected, now);
+        assert!(app.connected());
+        assert_eq!(
+            requests(&fx),
+            vec![(1, ClientRequest::Open(SessionParams { session_id: sid(1) }))]
+        );
+        assert_eq!(tab(&app).state, TabState::Opening);
+
+        let fx = app.update(err(1, ErrorCode::Busy, "busy"), now);
+        assert!(fx.is_empty());
+        assert!(tab(&app).retry_at.is_some());
+        let fx = app.update(AppEvent::Tick, now + OPEN_RETRY);
+        assert_eq!(
+            requests(&fx),
+            vec![(2, ClientRequest::Open(SessionParams { session_id: sid(1) }))]
+        );
+        let fx = app.update(ok(2, Value::Null), now);
+        assert_eq!(requests(&fx), vec![(3, history_of(sid(1)))]);
+        app.update(ok(3, json!([])), now);
+        assert_eq!(tab(&app).state, TabState::Idle);
+    }
+
+    #[test]
+    fn picker_open_while_disconnected() {
+        let mut app = app();
+        let now = Instant::now();
+        app.update(key(KeyCode::Char('r'), KeyModifiers::ALT), now);
+        let list = json!([{
+            "id": sid(7), "workspace": "/w", "title": "old", "created_at": 1, "updated_at": 2
+        }]);
+        app.update(ok(1, list), now);
+        app.update(AppEvent::Disconnected, now);
+        let fx = app.update(enter(), now);
+        assert!(fx.is_empty());
+        assert_eq!(app.tabs.len(), 2);
+        assert_eq!(tab(&app).session, Some(sid(7)));
+        assert_eq!(tab(&app).state, TabState::Disconnected);
+        let fx = app.update(AppEvent::Connected, now);
+        assert_eq!(
+            requests(&fx),
+            vec![(2, ClientRequest::Open(SessionParams { session_id: sid(7) }))]
+        );
+    }
+
+    #[test]
+    fn sessions_while_disconnected() {
+        let mut app = app();
+        let now = Instant::now();
+        app.update(AppEvent::Disconnected, now);
+        let fx = app.update(key(KeyCode::Char('r'), KeyModifiers::ALT), now);
+        assert!(fx.is_empty());
+        assert!(app.popup().is_none());
+        assert_eq!(flash_text(&app, now), Some(("not connected".into(), false)));
+    }
+
+    #[test]
+    fn disconnect_twice_is_harmless() {
+        let mut app = app();
+        let now = Instant::now();
+        idle(&mut app, sid(1));
+        assert!(is_reconnect(&app.update(AppEvent::Disconnected, now)));
+        assert!(app.update(AppEvent::Disconnected, now).is_empty());
+        assert_eq!(tab(&app).state, TabState::Disconnected);
+    }
+
+    #[test]
+    fn connected_without_disconnected_tabs() {
+        let mut app = app();
+        idle(&mut app, sid(1));
+        assert!(app.update(AppEvent::Connected, Instant::now()).is_empty());
+    }
+
+    #[test]
+    fn draft_not_reopened() {
+        let mut app = app();
+        let now = Instant::now();
+        app.update(AppEvent::Disconnected, now);
+        let fx = app.update(AppEvent::Connected, now);
+        assert!(fx.is_empty());
+        assert_eq!(tab(&app).state, TabState::Draft);
     }
 }
