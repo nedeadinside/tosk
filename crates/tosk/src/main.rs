@@ -12,6 +12,7 @@ mod popup;
 mod tab;
 #[cfg(test)]
 mod testing;
+mod ui;
 
 #[tokio::main]
 async fn main() {}

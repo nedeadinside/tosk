@@ -782,13 +782,13 @@ mod tests {
     fn help_popup() {
         let mut app = app();
         press(&mut app, KeyCode::F(1));
-        assert_eq!(app.popup(), Some(&Popup::Help));
+        assert_eq!(app.popup(), Some(&Popup::Help { top: 0 }));
         press(&mut app, KeyCode::Esc);
         assert!(app.popup().is_none());
 
         typed(&mut app, "/help");
         press(&mut app, KeyCode::Enter);
-        assert_eq!(app.popup(), Some(&Popup::Help));
+        assert_eq!(app.popup(), Some(&Popup::Help { top: 0 }));
         assert_eq!(text(&app), "");
     }
 

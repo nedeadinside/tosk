@@ -418,7 +418,7 @@ fn diff_body(old: &str, new: &str, width: u16) -> Vec<Line<'static>> {
 ///
 /// - `call`: the tool call.
 /// - returns: tool name and main argument.
-fn header_text(call: &ToolCall) -> String {
+pub fn header_text(call: &ToolCall) -> String {
     let main = match view(call) {
         View::Read { path } | View::Edit { path, .. } => path.to_string(),
         View::Write { path, content } => format!("{path} · {} lines", content.lines().count()),

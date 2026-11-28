@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use crossterm::event::{Event, KeyCode, KeyEvent};
@@ -15,6 +15,7 @@ use crate::feed::{self, Block, PreviewKind};
 use crate::keys::{self, Action, Focus, PopupKind};
 use crate::popup::{self, FilesPopup, Picker, RewindPicker};
 use crate::tab::{Tab, TabId, TabState};
+use crate::ui::{self, UiState};
 
 const FLASH: Duration = Duration::from_secs(4);
 const DOUBLE_PRESS: Duration = Duration::from_secs(2);
@@ -64,7 +65,7 @@ pub enum Popup {
     Sessions(Picker),
     Rewind(RewindPicker),
     Confirm(Confirm),
-    Help,
+    Help { top: usize },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -94,8 +95,9 @@ pub struct App {
     last_ctrl_c: Option<Instant>,
     last_esc: Option<Instant>,
     files: HashMap<PathBuf, Vec<String>>,
-    feed_rows: u16,
+    pub(crate) feed_rows: u16,
     changed: bool,
+    pub(crate) ui: UiState,
 }
 
 impl App {
@@ -120,6 +122,7 @@ impl App {
             files: HashMap::new(),
             feed_rows: 0,
             changed: true,
+            ui: UiState::default(),
         };
         let tab = app.draft();
         app.tabs.push(tab);
@@ -217,6 +220,20 @@ impl App {
         self.connected
     }
 
+    /// Gives the open popup for changes.
+    ///
+    /// - returns: the popup.
+    pub(crate) fn popup_mut(&mut self) -> Option<&mut Popup> {
+        self.popup.as_mut()
+    }
+
+    /// Gives the launch directory.
+    ///
+    /// - returns: the launch directory.
+    pub fn launch_dir(&self) -> &Path {
+        &self.launch_dir
+    }
+
     /// Builds a new draft tab in the launch directory.
     ///
     /// - returns: the tab.
@@ -229,7 +246,7 @@ impl App {
     /// Gives the current tab.
     ///
     /// - returns: the tab.
-    fn tab(&mut self) -> &mut Tab {
+    pub(crate) fn tab(&mut self) -> &mut Tab {
         &mut self.tabs[self.current]
     }
 
@@ -251,7 +268,7 @@ impl App {
             Popup::Sessions(_) => PopupKind::Sessions,
             Popup::Rewind(_) => PopupKind::Rewind,
             Popup::Confirm(_) => PopupKind::Confirm,
-            Popup::Help => PopupKind::Help,
+            Popup::Help { .. } => PopupKind::Help,
         })
     }
 
@@ -329,7 +346,7 @@ impl App {
             Action::PrevTab => self.switch((self.current + count - 1) % count),
             Action::NextTab => self.switch((self.current + 1) % count),
             Action::GoTab(i) if i < count => self.switch(i),
-            Action::Help => self.popup = Some(Popup::Help),
+            Action::Help => self.popup = Some(Popup::Help { top: 0 }),
             Action::No => self.popup = None,
             Action::PageUp => self.tab().scroll_up(page),
             Action::PageDown => self.tab().scroll_down(page),
@@ -381,9 +398,27 @@ impl App {
                 self.focus_input();
                 return self.text_key(key);
             }
-            Action::GoTab(_) | Action::Click { .. } | Action::None => {}
+            Action::Click { column, row } => self.click(column, row),
+            Action::GoTab(_) | Action::None => {}
         }
         Vec::new()
+    }
+
+    /// Handles a mouse click.
+    ///
+    /// - `column`: clicked column.
+    /// - `row`: clicked row.
+    fn click(&mut self, column: u16, row: u16) {
+        if self.popup.is_some() {
+            return;
+        }
+        if row == 0
+            && let Some(index) = ui::hit_tab(self, self.ui.width(), column)
+        {
+            self.switch(index);
+        } else if let Some(index) = ui::hit_block(self, row) {
+            self.tab().toggle_fold_at(index);
+        }
     }
 
     /// Moves focus back to the input.
@@ -1180,6 +1215,8 @@ impl App {
             }
             Some(Popup::Sessions(picker)) => picker.step(down, &self.launch_dir),
             Some(Popup::Rewind(picker)) => picker.step(down),
+            Some(Popup::Help { top }) if down => *top += 1,
+            Some(Popup::Help { top }) => *top = top.saturating_sub(1),
             _ => {}
         }
     }
@@ -1797,7 +1834,7 @@ mod tests {
         running(&mut app, sid(1));
 
         app.update(plain(KeyCode::F(1)), now);
-        assert_eq!(app.popup(), Some(&Popup::Help));
+        assert_eq!(app.popup(), Some(&Popup::Help { top: 0 }));
         let fx = app.update(plain(KeyCode::Esc), now);
         assert!(fx.is_empty());
         assert!(app.popup().is_none());

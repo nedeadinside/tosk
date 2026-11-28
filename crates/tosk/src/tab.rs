@@ -385,7 +385,16 @@ impl Tab {
 
     /// Toggles the fold state of the block under the feed cursor.
     pub fn toggle_fold(&mut self) {
-        if let Some(block) = self.cursor_block()
+        if let Some(cursor) = self.cursor {
+            self.toggle_fold_at(cursor);
+        }
+    }
+
+    /// Toggles the fold state of a block.
+    ///
+    /// - `index`: block index.
+    pub fn toggle_fold_at(&mut self, index: usize) {
+        if let Some(block) = self.blocks().into_iter().nth(index)
             && let Some(key) = feed::key(&block)
         {
             let folded = self.folded(&block);

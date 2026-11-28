@@ -196,7 +196,11 @@ fn popup_action(key: KeyEvent, kind: PopupKind) -> Action {
                 .modifiers
                 .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
     match kind {
-        PopupKind::Help => Action::None,
+        PopupKind::Help => match key.code {
+            KeyCode::Up => Action::PopupUp,
+            KeyCode::Down => Action::PopupDown,
+            _ => Action::None,
+        },
         PopupKind::Confirm => match key.code {
             KeyCode::Char('y' | 'Y') => Action::Yes,
             KeyCode::Char('n' | 'N') => Action::No,
@@ -388,6 +392,8 @@ mod tests {
             ));
         }
         assert_eq!(popup(plain(KeyCode::Char('a')), Help), Action::None);
+        assert_eq!(popup(plain(KeyCode::Up), Help), Action::PopupUp);
+        assert_eq!(popup(plain(KeyCode::Down), Help), Action::PopupDown);
         assert_eq!(popup(plain(KeyCode::Char('a')), Rewind), Action::None);
     }
 
