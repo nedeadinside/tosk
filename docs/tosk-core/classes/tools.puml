@@ -35,9 +35,12 @@ class EditFile <<struct>>
 class Shell <<struct>>
 class MemoryTool <<struct>> {
   -dirs: Dirs
+  +{static} new(dirs: Dirs) -> Self
+  -async list(&self, scope: Option<Scope>, ctx: &ToolContext) -> Result<String, ToolError>
 }
 class SkillTool <<struct>> {
   -dirs: Dirs
+  +{static} new(dirs: Dirs) -> Self
 }
 class Dirs <<config>>
 
@@ -54,7 +57,7 @@ Tool <|.. Shell
 Tool <|.. MemoryTool
 Tool <|.. SkillTool
 MemoryTool ..> "memory" : write, read,\nlist, delete
-SkillTool ..> "skills" : find, read_file
+SkillTool ..> "skills" : find, read_file,\nfiles, split_front_matter
 ToolRegistry ..> ToolsSettings
 ToolRegistry ..> ToolContext
 ToolRegistry ..> ToolResult
