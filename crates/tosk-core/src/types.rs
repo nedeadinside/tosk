@@ -129,6 +129,19 @@ pub enum EventKind {
     TurnFailed(String),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RewindMode {
+    All,
+    Conversation,
+    Files,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Rewound {
+    pub text: String,
+    pub files: Vec<PathBuf>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
