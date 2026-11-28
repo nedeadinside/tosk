@@ -1,0 +1,121 @@
+# tosk-protocol
+
+JSON-RPC 2.0 types shared by `toskd` and `tosk`. The crate does no IO and does not depend on `tosk-core`: it has its own copies of the core types, so `tosk` does not pull in `sqlx` and `genai`.
+
+- The copies produce the same JSON as the `tosk-core` types.
+- `toskd` converts core types into protocol types with plain functions. The orphan rule forbids `impl From` there, because both types are foreign to `toskd`.
+- `tosk-core` does not need `Serialize` on `Event`.
+
+## Transport
+
+- Unix socket. Its path and the daemon lifecycle are described in the `toskd` docs.
+- One message per line: a JSON object followed by `\n`. `serde_json` escapes line breaks inside strings, so a message never spans lines.
+- The client sends only requests. The server sends responses and notifications.
+- `id` is an unsigned integer picked by the client. Batches (JSON arrays) are not supported and get `InvalidRequest`.
+- The client matches responses to requests by `id`. Responses and notifications can arrive in any order. For example, the first `chunk` of a turn can come before the response to `session/send`.
+
+## Methods
+
+| Method | `params` | `result` | Errors |
+|---|---|---|---|
+| `session/create` | `{workspace}` | `{session_id}` | `InvalidParams`, `InvalidWorkspace`, `ShuttingDown` |
+| `session/open` | `{session_id}` | `null` | `NotFound`, `Busy`, `ShuttingDown` |
+| `session/send` | `{session_id, text}` | `null` | `NotOpen`, `Busy`, `ShuttingDown` |
+| `session/cancel` | `{session_id}` | `null` | `NotOpen` |
+| `session/close` | `{session_id}` | `null` | `NotOpen`, `Busy` |
+| `session/list` | omitted | `[SessionInfo]` | |
+| `session/history` | `{session_id}` | `[Message]` | `NotFound` |
+
+Any method can also return `Internal`.
+
+- `workspace` must be an absolute path. A relative path gets `InvalidParams`, because the daemon runs in a different directory than the client.
+- `session/send` returns as soon as the turn has started. The turn result comes in the event stream.
+- `session/cancel` on a session with no running turn does nothing and returns `null`.
+- `session/history` returns every stored message, including those before compactions. After a compaction the last user message appears twice: once before `compaction` and once right after it. The client hides the repeat that follows a `compaction` message.
+
+## Subscriptions
+
+![one session, two clients](./diagrams/session.png)
+
+- `session/create` and `session/open` subscribe the connection to the session. Opening a session twice from the same connection still makes one subscription.
+- `session/close` unsubscribes the connection. When the last subscriber leaves, `toskd` closes the session in `tosk-core`. A closed connection counts as `session/close` for every session it opened.
+- `session/send`, `session/cancel` and `session/close` work only on sessions this connection has opened. Otherwise they return `NotOpen`.
+- `session/list` and `session/history` work without a subscription.
+- Events are sent only to subscribers and are not replayed. A new subscriber calls `session/history` after `session/open`. If a turn is running at that moment, the client gets only the chunks sent after it subscribed. The full assistant message is in `session/history` once the turn ends.
+- If the agent of a session dies, subscribers get `turn_failed` and the session is gone from `tosk-core`. The next `session/send` returns `NotOpen`, and the client has to call `session/open` again.
+
+## Events
+
+The server sends every event as a `session/event` notification. Its `params` is `Event`: `{session_id, kind}`.
+
+| `kind.type` | Other `kind` fields |
+|---|---|
+| `chunk` | `text` |
+| `tool_started` | `id`, `name`, `args` (`ToolCall`) |
+| `tool_finished` | `call_id`, `content`, `status` (`ToolResult`) |
+| `compaction_started` | |
+| `compaction_finished` | |
+| `compaction_failed` | `error` |
+| `turn_finished` | |
+| `turn_cancelled` | |
+| `turn_failed` | `error` |
+
+- Events of one session arrive in the order `tosk-core` produced them.
+- Every turn ends with exactly one `turn_*` event.
+
+## Errors
+
+| Code | Name | When |
+|---|---|---|
+| -32700 | `ParseError` | the line is not valid JSON; the response `id` is `null` |
+| -32600 | `InvalidRequest` | valid JSON but not a request: missing `jsonrpc: "2.0"`, `id` or `method`, or a batch |
+| -32601 | `MethodNotFound` | unknown `method` |
+| -32602 | `InvalidParams` | `params` do not match the method |
+| -32603 | `Internal` | any other `RuntimeError`: config, prompt, LLM, database |
+| -32001 | `NotOpen` | the connection has not opened the session, or `RuntimeError::NotActive` |
+| -32002 | `Busy` | `RuntimeError::Busy`: a turn is running, or the session is loading or closing |
+| -32003 | `ShuttingDown` | `RuntimeError::ShuttingDown` |
+| -32004 | `NotFound` | `SessionError::NotFound` |
+| -32005 | `InvalidWorkspace` | `SessionError::InvalidWorkspace` |
+
+`message` holds the error text. `data` is never sent.
+
+## Examples
+
+Client to server:
+
+```json
+{"jsonrpc":"2.0","id":1,"method":"session/create","params":{"workspace":"/home/user/project"}}
+{"jsonrpc":"2.0","id":2,"method":"session/send","params":{"session_id":"7f0c…","text":"hi"}}
+{"jsonrpc":"2.0","id":3,"method":"session/list"}
+{"jsonrpc":"2.0","id":4,"method":"session/send","params":{"session_id":"7f0c…","text":"and now?"}}
+```
+
+Server to client:
+
+```json
+{"jsonrpc":"2.0","id":1,"result":{"session_id":"7f0c…"}}
+{"jsonrpc":"2.0","method":"session/event","params":{"session_id":"7f0c…","kind":{"type":"chunk","text":"Hel"}}}
+{"jsonrpc":"2.0","method":"session/event","params":{"session_id":"7f0c…","kind":{"type":"tool_started","id":"call_1","name":"read","args":{"path":"a.rs"}}}}
+{"jsonrpc":"2.0","id":2,"result":null}
+{"jsonrpc":"2.0","method":"session/event","params":{"session_id":"7f0c…","kind":{"type":"turn_finished"}}}
+{"jsonrpc":"2.0","id":4,"error":{"code":-32002,"message":"session is busy"}}
+```
+
+## Classes
+
+### rpc
+
+Request, response and notification envelopes.
+
+![rpc](./classes/rpc.png)
+
+- `toskd` reads a line into `Request`, then turns it into `ClientRequest` with `from_request`. Unknown `method` gives `MethodNotFound`, and bad `params` give `InvalidParams`.
+- `tosk` builds a request with `ClientRequest::into_request` and reads every line as `ServerMessage`.
+- `Response` carries `result` as a raw `serde_json::Value`. The client knows which method it called and decodes the value itself: `CreateResult` for `session/create`, `Vec<SessionInfo>` for `session/list`, `Vec<Message>` for `session/history`, `()` for the rest.
+
+### types
+
+Copies of the `tosk-core` types.
+
+![types](./classes/types.png)

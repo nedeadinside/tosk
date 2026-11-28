@@ -1,0 +1,114 @@
+@startuml rpc
+!include style.iuml
+
+title tosk-protocol::rpc
+
+class Version <<unit, serde>> {
+  {field} serialized as "2.0"
+}
+
+class Request <<struct, serde>> {
+  +jsonrpc: Version
+  +id: u64
+  +method: String
+  +params: serde_json::Value
+}
+
+enum ClientRequest {
+  {field} Create(CreateParams)
+  {field} Open(SessionParams)
+  {field} Send(SendParams)
+  {field} Cancel(SessionParams)
+  {field} Close(SessionParams)
+  List
+  {field} History(SessionParams)
+  +into_request(self, id: u64) -> Request
+  +{static} from_request(request: Request) -> Result<ClientRequest, RpcError>
+}
+
+class CreateParams <<struct, serde>> {
+  +workspace: PathBuf
+}
+
+class SessionParams <<struct, serde>> {
+  +session_id: SessionId
+}
+
+class SendParams <<struct, serde>> {
+  +session_id: SessionId
+  +text: String
+}
+
+class CreateResult <<struct, serde>> {
+  +session_id: SessionId
+}
+
+class Response <<struct, serde>> {
+  +jsonrpc: Version
+  +id: Option<u64>
+  {field} +outcome: Outcome (flatten)
+  +{static} ok(id: u64, result: serde_json::Value) -> Response
+  +{static} err(id: Option<u64>, error: RpcError) -> Response
+}
+
+enum Outcome <<serde>> {
+  {field} Result(serde_json::Value)
+  {field} Error(RpcError)
+}
+
+class RpcError <<struct, serde>> {
+  +code: i32
+  +message: String
+  +{static} new(code: ErrorCode, message: impl Into<String>) -> RpcError
+}
+
+enum ErrorCode <<repr(i32)>> {
+  ParseError = -32700
+  InvalidRequest = -32600
+  MethodNotFound = -32601
+  InvalidParams = -32602
+  Internal = -32603
+  NotOpen = -32001
+  Busy = -32002
+  ShuttingDown = -32003
+  NotFound = -32004
+  InvalidWorkspace = -32005
+}
+
+class Notification <<struct, serde>> {
+  +jsonrpc: Version
+  {field} +body: ServerNotification (flatten)
+  +{static} event(event: Event) -> Notification
+}
+
+enum ServerNotification <<serde, tag = method>> {
+  {field} Event(Event) as "session/event"
+}
+
+enum ServerMessage <<serde, untagged>> {
+  {field} Response(Response)
+  {field} Notification(Notification)
+}
+
+class SessionId <<types>>
+class Event <<types>>
+
+Request *-- Version
+ClientRequest ..> Request : into / from
+ClientRequest *-- CreateParams
+ClientRequest *-- SessionParams
+ClientRequest *-- SendParams
+ClientRequest ..> RpcError
+Response *-- Version
+Response *-- Outcome
+Outcome *-- RpcError
+RpcError ..> ErrorCode
+Notification *-- Version
+Notification *-- ServerNotification
+ServerNotification *-- Event
+ServerMessage *-- Response
+ServerMessage *-- Notification
+SessionParams *-- SessionId
+SendParams *-- SessionId
+CreateResult *-- SessionId
+@enduml

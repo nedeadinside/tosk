@@ -1,0 +1,73 @@
+@startuml types
+!include style.iuml
+
+title tosk-protocol::types
+
+class SessionId <<struct, Copy, Eq, Hash, serde>> {
+  +0: Uuid
+}
+
+class SessionInfo <<struct, serde>> {
+  +id: SessionId
+  +workspace: PathBuf
+  +created_at: i64
+}
+
+enum Message <<serde, tag = type>> {
+  User { text: String }
+  Assistant { text: String, tool_calls: Vec<ToolCall>, usage: Option<Usage> }
+  {field} ToolResult(ToolResult)
+  Compaction { summary: String }
+}
+
+class ToolCall <<struct, serde>> {
+  +id: String
+  +name: String
+  +args: serde_json::Value
+}
+
+class ToolResult <<struct, serde>> {
+  +call_id: String
+  +content: String
+  +status: ToolStatus
+}
+
+enum ToolStatus <<serde>> {
+  Ok
+  Error
+  Cancelled
+  Failed
+}
+
+class Usage <<struct, serde>> {
+  +input_tokens: u32
+  +output_tokens: u32
+}
+
+class Event <<struct, serde>> {
+  +session_id: SessionId
+  +kind: EventKind
+}
+
+enum EventKind <<serde, tag = type>> {
+  Chunk { text: String }
+  {field} ToolStarted(ToolCall)
+  {field} ToolFinished(ToolResult)
+  CompactionStarted
+  CompactionFinished
+  CompactionFailed { error: String }
+  TurnFinished
+  TurnCancelled
+  TurnFailed { error: String }
+}
+
+SessionInfo *-- SessionId
+Message *-- ToolCall
+Message *-- ToolResult
+Message *-- Usage
+ToolResult *-- ToolStatus
+Event *-- SessionId
+Event *-- EventKind
+EventKind *-- ToolCall
+EventKind *-- ToolResult
+@enduml

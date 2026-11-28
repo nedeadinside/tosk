@@ -5,7 +5,7 @@ src/main.rs       bin - tosk-dev, interactive CLI straight over tosk-core
 crates/
   tosk-core/      lib - harness, see docs/tosk-core/
   toskd/          bin - daemon, JSON-RPC wrapper over tosk-core
-  tosk-protocol/  lib - JSON-RPC types shared by toskd and tosk
+  tosk-protocol/  lib - JSON-RPC types shared by toskd and tosk, see docs/tosk-protocol/
   tosk/           bin - TUI
 ```
 
