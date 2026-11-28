@@ -8,7 +8,7 @@ use tokio::task::{self, JoinError, JoinSet};
 use tokio_util::sync::CancellationToken;
 
 use crate::agent::{Agent, AgentDeps, AgentHandle, RunRequest};
-use crate::config::{ConfigError, Settings};
+use crate::config::{ConfigError, Dirs, Settings};
 use crate::llm::{LlmClient, LlmError};
 use crate::prompts::{PromptError, Prompts};
 use crate::session::{Session, SessionError, SessionStore};
@@ -104,22 +104,28 @@ impl Runtime {
     /// - `events`: channel that receives session events.
     /// - returns: `Runtime` or `RuntimeError`.
     pub async fn start(events: mpsc::Sender<Event>) -> Result<Runtime, RuntimeError> {
-        Self::start_with(Settings::load()?, events).await
+        let dirs = Dirs {
+            tosk_home: std::env::current_dir().map_err(ConfigError::Io)?,
+            user_home: std::env::home_dir(),
+        };
+        Self::start_with(Settings::load()?, dirs, events).await
     }
 
-    /// Starts the runtime with the given settings.
+    /// Starts the runtime with the given settings and directories.
     ///
     /// - `settings`: runtime settings.
+    /// - `dirs`: tosk and user home directories.
     /// - `events`: channel that receives session events.
     /// - returns: `Runtime` or `RuntimeError`.
     pub async fn start_with(
         settings: Settings,
+        dirs: Dirs,
         events: mpsc::Sender<Event>,
     ) -> Result<Runtime, RuntimeError> {
         let llm = LlmClient::new(&settings.llm)?;
-        let prompts = Prompts::new(&settings.prompts, &settings.instructions)?;
+        let prompts = Prompts::new(&settings.prompts, &settings.instructions, &dirs)?;
         let store = Arc::new(SessionStore::open(&settings.session).await?);
-        let tools = ToolRegistry::new(&settings.tools);
+        let tools = ToolRegistry::new(&settings.tools, &dirs);
         let (agent_tx, agent_events) = mpsc::channel(AGENT_EVENTS_CAPACITY);
         let (control_tx, control) = mpsc::channel(CONTROL_CAPACITY);
         let actor = RuntimeActor {
@@ -508,7 +514,7 @@ impl RuntimeActor {
 mod tests {
     use super::*;
     use crate::config::{AgentSettings, PromptsSettings, SessionSettings, ToolsSettings};
-    use crate::testing::{MockLlm, MockReply, test_instructions};
+    use crate::testing::{MockLlm, MockReply, test_dirs, test_instructions};
     use std::time::{Duration, Instant};
     use tempfile::TempDir;
     use tokio::task::JoinHandle;
@@ -552,10 +558,13 @@ mod tests {
                 let _ = out.send(event);
             }
         });
-        let runtime = timeout(WAIT, Runtime::start_with(settings(&dir, mock), tx))
-            .await
-            .unwrap()
-            .unwrap();
+        let runtime = timeout(
+            WAIT,
+            Runtime::start_with(settings(&dir, mock), test_dirs(dir.path()), tx),
+        )
+        .await
+        .unwrap()
+        .unwrap();
         Harness {
             dir,
             workspace,
@@ -638,9 +647,12 @@ mod tests {
         let mut settings = settings(&dir, &mock);
         settings.prompts.compaction = Some(dir.path().join("compaction.md"));
         let (tx, _rx) = mpsc::channel(4);
-        let result = timeout(WAIT, Runtime::start_with(settings, tx))
-            .await
-            .unwrap();
+        let result = timeout(
+            WAIT,
+            Runtime::start_with(settings, test_dirs(dir.path()), tx),
+        )
+        .await
+        .unwrap();
         assert!(matches!(
             result,
             Err(RuntimeError::Prompt(PromptError::Missing(p))) if p == dir.path().join("compaction.md")
@@ -657,10 +669,13 @@ mod tests {
         let mut settings = settings(&dir, &mock);
         settings.prompts.system = Some(dir.path().join("system.md"));
         let (tx, mut rx) = mpsc::channel(16);
-        let runtime = timeout(WAIT, Runtime::start_with(settings, tx))
-            .await
-            .unwrap()
-            .unwrap();
+        let runtime = timeout(
+            WAIT,
+            Runtime::start_with(settings, test_dirs(dir.path()), tx),
+        )
+        .await
+        .unwrap()
+        .unwrap();
         let id = timeout(WAIT, runtime.create(workspace.clone()))
             .await
             .unwrap()
@@ -676,9 +691,16 @@ mod tests {
             }
         }
         let workspace = std::fs::canonicalize(&workspace).unwrap();
-        assert_eq!(
-            mock.requests()[0]["messages"][0]["content"],
-            format!("custom in {}", workspace.display())
+        let system = mock.requests()[0]["messages"][0]["content"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert!(
+            system.starts_with(&format!(
+                "custom in {}\n\n# Memory\n\n",
+                workspace.display()
+            )),
+            "{system}"
         );
         timeout(WAIT, runtime.shutdown()).await.unwrap();
     }
@@ -691,6 +713,12 @@ mod tests {
         std::fs::write(h.workspace.join("AGENTS.md"), "old rule").unwrap();
         let id = h.create().await;
         std::fs::write(h.workspace.join("AGENTS.md"), "new rule").unwrap();
+        let skill = h.workspace.join(".agents/skills/pdf");
+        std::fs::create_dir_all(&skill).unwrap();
+        std::fs::write(skill.join("SKILL.md"), "---\ndescription: Read PDFs\n---\n").unwrap();
+        crate::memory::write(&h.dir.path().join("memory"), "pref", "short answers", "x")
+            .await
+            .unwrap();
 
         let system = |index: usize| {
             mock.requests()[index]["messages"][0]["content"]
@@ -704,6 +732,8 @@ mod tests {
         assert!(first.contains("global rule"));
         assert!(first.contains("old rule"));
         assert!(!first.contains("new rule"));
+        assert!(!first.contains("# Skills"));
+        assert!(first.contains("## Global\n\n(no notes)"));
         h.send(id, "second").await.unwrap();
         h.turn(id).await;
         assert_eq!(system(1), first);
@@ -716,6 +746,8 @@ mod tests {
         assert!(reopened.contains("global rule"));
         assert!(reopened.contains("new rule"));
         assert!(!reopened.contains("old rule"));
+        assert!(reopened.contains("- pdf: Read PDFs"));
+        assert!(reopened.contains("## Global\n\n- pref: short answers"));
         h.shutdown().await;
     }
 
@@ -726,10 +758,50 @@ mod tests {
         let mut settings = settings(&dir, &mock);
         settings.llm.endpoint = "not a url".into();
         let (tx, _rx) = mpsc::channel(4);
-        let result = timeout(WAIT, Runtime::start_with(settings, tx))
-            .await
-            .unwrap();
+        let result = timeout(
+            WAIT,
+            Runtime::start_with(settings, test_dirs(dir.path()), tx),
+        )
+        .await
+        .unwrap();
         assert!(matches!(result, Err(RuntimeError::Llm(_))));
+    }
+
+    #[tokio::test]
+    async fn memory_tool_writes_under_tosk_home() {
+        let call = crate::types::ToolCall {
+            id: "c1".into(),
+            name: "memory".into(),
+            args: serde_json::json!({
+                "action": "write",
+                "scope": "global",
+                "name": "pref",
+                "description": "likes tests",
+                "content": "x"
+            }),
+        };
+        let mock = MockLlm::start(vec![
+            MockReply::ToolCalls(vec![call]),
+            MockReply::Text("saved".into()),
+        ])
+        .await;
+        let mut h = harness(&mock).await;
+        let id = h.create().await;
+        h.send(id, "remember").await.unwrap();
+        h.turn(id).await;
+        assert!(h.dir.path().join("memory/pref.md").is_file());
+        let requests = mock.requests();
+        let tools: Vec<&str> = requests[0]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|tool| tool["function"]["name"].as_str())
+            .collect();
+        assert!(
+            tools.contains(&"memory") && tools.contains(&"skill"),
+            "{tools:?}"
+        );
+        h.shutdown().await;
     }
 
     #[tokio::test]

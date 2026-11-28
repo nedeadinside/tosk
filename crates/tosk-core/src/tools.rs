@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::io::ErrorKind;
+use std::io::{self, ErrorKind};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -8,14 +8,18 @@ use async_trait::async_trait;
 use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 
-use crate::config::ToolsSettings;
+use crate::config::{Dirs, ToolsSettings};
 use crate::types::{ToolCall, ToolResult, ToolSpec, ToolStatus};
 
 mod fs;
+mod memory;
 mod shell;
+mod skill;
 
 pub use fs::{EditFile, ReadFile, WriteFile};
+pub use memory::MemoryTool;
 pub use shell::Shell;
+pub use skill::SkillTool;
 
 pub struct ToolRegistry {
     tools: HashMap<String, Arc<dyn Tool>>,
@@ -59,8 +63,9 @@ impl ToolRegistry {
     /// Creates a registry with the built-in tools.
     ///
     /// - `settings`: tool settings.
+    /// - `dirs`: tosk and user home directories for the memory and skill tools.
     /// - returns: new `ToolRegistry`.
-    pub fn new(settings: &ToolsSettings) -> Self {
+    pub fn new(settings: &ToolsSettings, dirs: &Dirs) -> Self {
         let mut registry = Self {
             tools: HashMap::new(),
             timeout: settings.command_timeout,
@@ -69,6 +74,8 @@ impl ToolRegistry {
         registry.register(Arc::new(WriteFile));
         registry.register(Arc::new(EditFile));
         registry.register(Arc::new(Shell));
+        registry.register(Arc::new(MemoryTool::new(dirs.clone())));
+        registry.register(Arc::new(SkillTool::new(dirs.clone())));
         registry
     }
 
@@ -182,6 +189,18 @@ fn resolve(workspace: &Path, path: &str) -> Result<PathBuf, ToolError> {
     }
 }
 
+/// Maps an io error to a tool error, `InvalidInput` becoming `ToolError::InvalidArgs`.
+///
+/// - `error`: io error from `memory` or `skills`.
+/// - returns: `ToolError`.
+fn io_error(error: io::Error) -> ToolError {
+    if error.kind() == ErrorKind::InvalidInput {
+        ToolError::InvalidArgs(error.to_string())
+    } else {
+        ToolError::Io(error)
+    }
+}
+
 /// Reads a required string argument.
 ///
 /// - `args`: JSON arguments.
@@ -200,9 +219,15 @@ mod tests {
     use std::time::Instant;
 
     fn registry(timeout: Duration) -> ToolRegistry {
-        ToolRegistry::new(&ToolsSettings {
-            command_timeout: timeout,
-        })
+        ToolRegistry::new(
+            &ToolsSettings {
+                command_timeout: timeout,
+            },
+            &Dirs {
+                tosk_home: PathBuf::from("/nonexistent/tosk"),
+                user_home: None,
+            },
+        )
     }
 
     fn ctx(workspace: &Path) -> ToolContext {
@@ -250,7 +275,17 @@ mod tests {
             .into_iter()
             .map(|s| s.name)
             .collect();
-        assert_eq!(names, ["edit_file", "read_file", "shell", "write_file"]);
+        assert_eq!(
+            names,
+            [
+                "edit_file",
+                "memory",
+                "read_file",
+                "shell",
+                "skill",
+                "write_file"
+            ]
+        );
     }
 
     #[tokio::test]
@@ -258,7 +293,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut reg = registry(Duration::from_secs(1));
         reg.register(Arc::new(Echo("replaced")));
-        assert_eq!(reg.specs().len(), 4);
+        assert_eq!(reg.specs().len(), 6);
         let res = reg
             .call(&call("read_file", json!({})), &ctx(dir.path()))
             .await;
@@ -334,6 +369,14 @@ mod tests {
         assert_eq!(res.status, ToolStatus::Cancelled);
         assert_eq!(res.content, "cancelled");
         assert!(!dir.path().join("a.txt").exists());
+    }
+
+    #[test]
+    fn io_error_maps_invalid_input_to_invalid_args() {
+        let err = io_error(io::Error::new(ErrorKind::InvalidInput, "bad name"));
+        assert!(matches!(err, ToolError::InvalidArgs(m) if m == "bad name"));
+        let err = io_error(io::Error::new(ErrorKind::NotFound, "gone"));
+        assert!(matches!(err, ToolError::Io(e) if e.kind() == ErrorKind::NotFound));
     }
 
     #[test]

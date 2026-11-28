@@ -18,8 +18,13 @@ class "prompts (module)" as module <<functions>> {
   {static} SYSTEM: &str = include_str!("../prompts/system.md")
   {static} COMPACTION: &str = include_str!("../prompts/compaction.md")
   +{static} project_root(workspace: &Path) -> PathBuf
+  +{static} project_dirs(workspace: &Path) -> Vec<PathBuf>
   -{static} instruction_paths(global: &Path, workspace: &Path) -> Vec<PathBuf>
   -{static} render(system: &str, workspace: &Path, files: &[(PathBuf, String)], max_bytes: usize, skills: &[SkillInfo], memory: &MemorySnapshot) -> String
+  -{static} instructions_section(files: &[(PathBuf, String)], max_bytes: usize) -> Option<String>
+  -{static} skills_section(skills: &[SkillInfo]) -> Option<String>
+  -{static} memory_section(memory: &MemorySnapshot) -> String
+  -{static} note_lines(notes: &[Note]) -> String
 }
 
 enum PromptError <<thiserror>> {

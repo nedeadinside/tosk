@@ -2,7 +2,9 @@ use std::collections::HashSet;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
-use crate::config::{InstructionsSettings, PromptsSettings};
+use crate::config::{Dirs, InstructionsSettings, PromptsSettings};
+use crate::memory::{self, MemorySnapshot, Note};
+use crate::skills::{self, SkillInfo};
 
 const SYSTEM: &str = include_str!("../prompts/system.md");
 
@@ -13,11 +15,20 @@ const AGENTS_FILE: &str = "AGENTS.md";
 const INSTRUCTIONS_NOTE: &str =
     "Later files are more specific than earlier ones and win when they conflict.";
 
+const SKILLS_NOTE: &str =
+    "Skills available in this session. Load a skill before doing the task it describes.";
+
+const MEMORY_NOTE: &str =
+    "Notes saved in earlier sessions. Read the full note when its description is relevant.";
+
+const NO_NOTES: &str = "(no notes)";
+
 #[derive(Debug, Clone)]
 pub struct Prompts {
     system: String,
     compaction: String,
     instructions: InstructionsSettings,
+    dirs: Dirs,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -33,25 +44,37 @@ impl Prompts {
     ///
     /// - `prompts`: prompt override settings.
     /// - `instructions`: instruction file settings.
+    /// - `dirs`: tosk and user home directories for skills and memory.
     /// - returns: `Prompts` or `PromptError`.
     pub fn new(
         prompts: &PromptsSettings,
         instructions: &InstructionsSettings,
+        dirs: &Dirs,
     ) -> Result<Prompts, PromptError> {
         Ok(Self {
             system: read_override(prompts.system.as_deref(), SYSTEM)?,
             compaction: read_override(prompts.compaction.as_deref(), COMPACTION)?,
             instructions: instructions.clone(),
+            dirs: dirs.clone(),
         })
     }
 
-    /// Builds the system prompt of a session from the base prompt and its instruction files.
+    /// Builds the system prompt of a session from the base prompt, instruction files, skills and notes.
     ///
     /// - `workspace`: session workspace path.
     /// - returns: system prompt text.
     pub async fn system_prompt(&self, workspace: &Path) -> String {
         let files = self.instructions(workspace).await;
-        render(&self.system, workspace, &files, self.instructions.max_bytes)
+        let skills = skills::find(&self.dirs, workspace).await;
+        let memory = memory::snapshot(&self.dirs, workspace).await;
+        render(
+            &self.system,
+            workspace,
+            &files,
+            self.instructions.max_bytes,
+            &skills,
+            &memory,
+        )
     }
 
     /// Returns the compaction prompt.
@@ -104,12 +127,28 @@ fn read_override(path: Option<&Path>, builtin: &str) -> Result<String, PromptErr
 ///
 /// - `workspace`: session workspace path.
 /// - returns: project root, or the workspace itself without one.
-fn project_root(workspace: &Path) -> PathBuf {
+pub(crate) fn project_root(workspace: &Path) -> PathBuf {
     workspace
         .ancestors()
         .find(|dir| dir.join(".git").exists())
         .unwrap_or(workspace)
         .to_path_buf()
+}
+
+/// Lists the directories from the project root down to the workspace.
+///
+/// - `workspace`: session workspace path.
+/// - returns: directories, project root first.
+pub(crate) fn project_dirs(workspace: &Path) -> Vec<PathBuf> {
+    let root = project_root(workspace);
+    let mut dirs: Vec<PathBuf> = workspace
+        .ancestors()
+        .take_while(|dir| *dir != root)
+        .map(Path::to_path_buf)
+        .collect();
+    dirs.push(root);
+    dirs.reverse();
+    dirs
 }
 
 /// Lists the instruction file candidates from the global file down to the workspace.
@@ -118,34 +157,54 @@ fn project_root(workspace: &Path) -> PathBuf {
 /// - `workspace`: session workspace path.
 /// - returns: candidate paths in prompt order.
 fn instruction_paths(global: &Path, workspace: &Path) -> Vec<PathBuf> {
-    let root = project_root(workspace);
-    let mut dirs: Vec<&Path> = workspace
-        .ancestors()
-        .take_while(|dir| *dir != root)
-        .collect();
-    dirs.push(&root);
     let mut paths = vec![global.to_path_buf()];
-    paths.extend(dirs.iter().rev().map(|dir| dir.join(AGENTS_FILE)));
+    paths.extend(
+        project_dirs(workspace)
+            .iter()
+            .map(|dir| dir.join(AGENTS_FILE)),
+    );
     paths
 }
 
-/// Renders the system prompt from the base text and instruction files within a byte budget.
+/// Renders the system prompt from the base text, instruction files within a byte budget, skills and notes.
 ///
 /// - `system`: base system prompt.
 /// - `workspace`: session workspace path.
 /// - `files`: instruction file paths and contents in order.
 /// - `max_bytes`: byte limit for all instruction contents together.
+/// - `skills`: skills of the session.
+/// - `memory`: notes of both scopes.
 /// - returns: system prompt text.
-fn render(system: &str, workspace: &Path, files: &[(PathBuf, String)], max_bytes: usize) -> String {
+fn render(
+    system: &str,
+    workspace: &Path,
+    files: &[(PathBuf, String)],
+    max_bytes: usize,
+    skills: &[SkillInfo],
+    memory: &MemorySnapshot,
+) -> String {
     let base = system.replace("{workspace}", &workspace.display().to_string());
-    let mut budget = max_bytes;
     let mut sections = Vec::new();
+    sections.extend(instructions_section(files, max_bytes));
+    sections.extend(skills_section(skills));
+    sections.push(memory_section(memory));
+    format!("{}\n\n{}\n", base.trim_end(), sections.join("\n\n"))
+}
+
+/// Renders the `# Instructions` section within a byte budget.
+///
+/// - `files`: instruction file paths and contents in order.
+/// - `max_bytes`: byte limit for all instruction contents together.
+/// - returns: section text, `None` when no file fits.
+fn instructions_section(files: &[(PathBuf, String)], max_bytes: usize) -> Option<String> {
+    let mut budget = max_bytes;
+    let mut parts = Vec::new();
     for (path, text) in files {
         let cut = text.floor_char_boundary(budget);
         if cut == 0 && !text.is_empty() {
             break;
         }
-        sections.push(format!(
+        parts.push(format!(
             "## {}\n\n{}",
             path.display(),
             text[..cut].trim_end()
@@ -155,19 +214,62 @@ fn render(system: &str, workspace: &Path, files: &[(PathBuf, String)], max_bytes
             break;
         }
     }
-    if sections.is_empty() {
-        return base;
+    if parts.is_empty() {
+        return None;
     }
+    Some(format!(
+        "# Instructions\n\n{INSTRUCTIONS_NOTE}\n\n{}",
+        parts.join("\n\n")
+    ))
+}
+
+/// Renders the `# Skills` section.
+///
+/// - `skills`: skills of the session.
+/// - returns: section text, `None` without skills.
+fn skills_section(skills: &[SkillInfo]) -> Option<String> {
+    if skills.is_empty() {
+        return None;
+    }
+    let lines: Vec<String> = skills
+        .iter()
+        .map(|skill| format!("- {}: {}", skill.name, skill.description))
+        .collect();
+    Some(format!("# Skills\n\n{SKILLS_NOTE}\n\n{}", lines.join("\n")))
+}
+
+/// Renders the `# Memory` section with both scopes.
+///
+/// - `memory`: notes of both scopes.
+/// - returns: section text.
+fn memory_section(memory: &MemorySnapshot) -> String {
     format!(
-        "{}\n\n# Instructions\n\n{INSTRUCTIONS_NOTE}\n\n{}\n",
-        base.trim_end(),
-        sections.join("\n\n")
+        "# Memory\n\n{MEMORY_NOTE}\n\n## Global\n\n{}\n\n## Project {}\n\n{}",
+        note_lines(&memory.global),
+        memory.project_root.display(),
+        note_lines(&memory.project)
     )
+}
+
+/// Renders notes as list lines.
+///
+/// - `notes`: notes of one scope.
+/// - returns: one line per note, or `(no notes)`.
+fn note_lines(notes: &[Note]) -> String {
+    if notes.is_empty() {
+        return NO_NOTES.to_string();
+    }
+    notes
+        .iter()
+        .map(|note| format!("- {}: {}", note.name, note.description))
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::memory::Scope;
 
     fn files(items: &[(&str, &str)]) -> Vec<(PathBuf, String)> {
         items
@@ -187,11 +289,68 @@ mod tests {
         std::fs::canonicalize(path).unwrap()
     }
 
+    fn no_dirs() -> Dirs {
+        Dirs {
+            tosk_home: PathBuf::from("/nonexistent/tosk"),
+            user_home: None,
+        }
+    }
+
+    fn dirs(home: &Path) -> Dirs {
+        Dirs {
+            tosk_home: home.join("tosk"),
+            user_home: Some(home.to_path_buf()),
+        }
+    }
+
+    fn empty_memory(root: &str) -> MemorySnapshot {
+        MemorySnapshot {
+            project_root: PathBuf::from(root),
+            global: Vec::new(),
+            project: Vec::new(),
+        }
+    }
+
+    fn memory_tail(root: &str) -> String {
+        format!(
+            "# Memory\n\n{MEMORY_NOTE}\n\n## Global\n\n(no notes)\n\n## Project {root}\n\n(no notes)\n"
+        )
+    }
+
+    fn render_files(
+        system: &str,
+        workspace: &Path,
+        files: &[(PathBuf, String)],
+        max_bytes: usize,
+    ) -> String {
+        render(
+            system,
+            workspace,
+            files,
+            max_bytes,
+            &[],
+            &empty_memory("/p"),
+        )
+    }
+
+    fn instructions(text: &str) -> &str {
+        &text[..text.find("\n\n# Memory\n\n").unwrap()]
+    }
+
+    fn note(scope: Scope, name: &str, description: &str) -> Note {
+        Note {
+            scope,
+            name: name.into(),
+            description: description.into(),
+        }
+    }
+
     #[test]
     fn builtin_prompts_are_used_without_overrides() {
         let prompts = Prompts::new(
             &PromptsSettings::default(),
             &InstructionsSettings::default(),
+            &no_dirs(),
         )
         .unwrap();
         assert_eq!(prompts.system, SYSTEM);
@@ -211,6 +370,7 @@ mod tests {
                 compaction: Some(dir.path().join("c.md")),
             },
             &InstructionsSettings::default(),
+            &no_dirs(),
         )
         .unwrap();
         assert_eq!(prompts.system, "custom {workspace}");
@@ -222,6 +382,7 @@ mod tests {
                 compaction: Some(dir.path().join("c.md")),
             },
             &InstructionsSettings::default(),
+            &no_dirs(),
         )
         .unwrap();
         assert_eq!(only_compaction.system, SYSTEM);
@@ -241,7 +402,8 @@ mod tests {
                 compaction: Some(dir.path().join("none.md")),
             },
         ] {
-            let err = Prompts::new(&settings, &InstructionsSettings::default()).unwrap_err();
+            let err =
+                Prompts::new(&settings, &InstructionsSettings::default(), &no_dirs()).unwrap_err();
             assert!(matches!(err, PromptError::Missing(p) if p == dir.path().join("none.md")));
         }
     }
@@ -253,7 +415,8 @@ mod tests {
             system: Some(dir.path().to_path_buf()),
             compaction: None,
         };
-        let err = Prompts::new(&settings, &InstructionsSettings::default()).unwrap_err();
+        let err =
+            Prompts::new(&settings, &InstructionsSettings::default(), &no_dirs()).unwrap_err();
         assert!(matches!(err, PromptError::Io(_)));
     }
 
@@ -268,6 +431,7 @@ mod tests {
                 compaction: Some(path.clone()),
             },
             &InstructionsSettings::default(),
+            &no_dirs(),
         )
         .unwrap();
         std::fs::write(&path, "second").unwrap();
@@ -283,19 +447,22 @@ mod tests {
     }
 
     #[test]
-    fn render_without_files_is_base_text() {
-        let text = render(
-            "work in {workspace}, {workspace}",
+    fn render_without_files_has_only_memory() {
+        let text = render_files(
+            "work in {workspace}, {workspace}\n",
             Path::new("/ws/a"),
             &[],
             100,
         );
-        assert_eq!(text, "work in /ws/a, /ws/a");
+        assert_eq!(
+            text,
+            format!("work in /ws/a, /ws/a\n\n{}", memory_tail("/p"))
+        );
     }
 
     #[test]
     fn render_lays_out_files_in_order() {
-        let text = render(
+        let text = render_files(
             "base {workspace}\n",
             Path::new("/ws"),
             &files(&[("/g/AGENTS.md", "global\n"), ("/ws/AGENTS.md", "local")]),
@@ -304,44 +471,141 @@ mod tests {
         assert_eq!(
             text,
             format!(
-                "base /ws\n\n# Instructions\n\n{INSTRUCTIONS_NOTE}\n\n## /g/AGENTS.md\n\nglobal\n\n## /ws/AGENTS.md\n\nlocal\n"
+                "base /ws\n\n# Instructions\n\n{INSTRUCTIONS_NOTE}\n\n## /g/AGENTS.md\n\nglobal\n\n## /ws/AGENTS.md\n\nlocal\n\n{}",
+                memory_tail("/p")
             )
         );
     }
 
     #[test]
     fn render_cuts_crossing_file_and_drops_later_ones() {
-        let text = render(
+        let text = render_files(
             "base",
             Path::new("/ws"),
             &files(&[("/a", "aaaa"), ("/b", "bbbbbb"), ("/c", "cc")]),
             7,
         );
-        assert!(text.contains("## /a\n\naaaa\n\n## /b\n\nbbb\n"), "{text}");
+        assert!(
+            instructions(&text).ends_with("## /a\n\naaaa\n\n## /b\n\nbbb"),
+            "{text}"
+        );
         assert!(!text.contains("bbbb"));
         assert!(!text.contains("/c"));
     }
 
     #[test]
     fn render_cuts_on_char_boundary() {
-        let text = render("base", Path::new("/ws"), &files(&[("/a", "aéb")]), 2);
-        assert!(text.ends_with("## /a\n\na\n"), "{text}");
-        let text = render("base", Path::new("/ws"), &files(&[("/a", "aéb")]), 3);
-        assert!(text.ends_with("## /a\n\naé\n"), "{text}");
+        let text = render_files("base", Path::new("/ws"), &files(&[("/a", "aéb")]), 2);
+        assert!(instructions(&text).ends_with("## /a\n\na"), "{text}");
+        let text = render_files("base", Path::new("/ws"), &files(&[("/a", "aéb")]), 3);
+        assert!(instructions(&text).ends_with("## /a\n\naé"), "{text}");
     }
 
     #[test]
     fn render_drops_files_after_budget_is_used() {
-        let text = render(
+        let text = render_files(
             "base",
             Path::new("/ws"),
             &files(&[("/a", "aaaa"), ("/b", "bb")]),
             4,
         );
-        assert!(text.ends_with("## /a\n\naaaa\n"), "{text}");
+        assert!(instructions(&text).ends_with("## /a\n\naaaa"), "{text}");
         assert!(!text.contains("/b"));
-        let text = render("base", Path::new("/ws"), &files(&[("/a", "éa")]), 1);
-        assert_eq!(text, "base");
+        let text = render_files("base", Path::new("/ws"), &files(&[("/a", "éa")]), 1);
+        assert_eq!(text, format!("base\n\n{}", memory_tail("/p")));
+    }
+
+    #[test]
+    fn render_matches_spec_layout() {
+        let skills = [
+            SkillInfo {
+                name: "git-release".into(),
+                description: "Prepare release notes, version bumps and tags".into(),
+                dir: PathBuf::from("/s/git-release"),
+            },
+            SkillInfo {
+                name: "pdf".into(),
+                description: "Read, fill and merge PDF files".into(),
+                dir: PathBuf::from("/s/pdf"),
+            },
+        ];
+        let memory = MemorySnapshot {
+            project_root: PathBuf::from("/home/user/project"),
+            global: vec![note(
+                Scope::Global,
+                "code-comments",
+                "only one-sentence doc comments on functions",
+            )],
+            project: Vec::new(),
+        };
+        let text = render(
+            "<base> {workspace}",
+            Path::new("/home/user/project"),
+            &files(&[
+                ("/home/user/.tosk/AGENTS.md", "global"),
+                ("/home/user/project/AGENTS.md", "project"),
+            ]),
+            1000,
+            &skills,
+            &memory,
+        );
+        let expected = format!(
+            "<base> /home/user/project
+
+# Instructions
+
+{INSTRUCTIONS_NOTE}
+
+## /home/user/.tosk/AGENTS.md
+
+global
+
+## /home/user/project/AGENTS.md
+
+project
+
+# Skills
+
+Skills available in this session. Load a skill before doing the task it describes.
+
+- git-release: Prepare release notes, version bumps and tags
+- pdf: Read, fill and merge PDF files
+
+# Memory
+
+Notes saved in earlier sessions. Read the full note when its description is relevant.
+
+## Global
+
+- code-comments: only one-sentence doc comments on functions
+
+## Project /home/user/project
+
+(no notes)
+"
+        );
+        assert_eq!(text, expected);
+    }
+
+    #[test]
+    fn render_lists_project_notes_and_leaves_out_empty_skills() {
+        let memory = MemorySnapshot {
+            project_root: PathBuf::from("/r"),
+            global: Vec::new(),
+            project: vec![
+                note(Scope::Project, "a", "first"),
+                note(Scope::Project, "b", "second"),
+            ],
+        };
+        let text = render("base", Path::new("/r"), &[], 10, &[], &memory);
+        assert_eq!(
+            text,
+            format!(
+                "base\n\n# Memory\n\n{MEMORY_NOTE}\n\n## Global\n\n(no notes)\n\n## Project /r\n\n- a: first\n- b: second\n"
+            )
+        );
+        assert!(!text.contains("# Skills"));
+        assert!(!text.contains("# Instructions"));
     }
 
     #[test]
@@ -357,6 +621,21 @@ mod tests {
         assert_eq!(project_root(&nested), root.join("a"));
         std::fs::create_dir(nested.join(".git")).unwrap();
         assert_eq!(project_root(&nested), nested);
+    }
+
+    #[test]
+    fn project_dirs_go_from_root_to_workspace() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = canonical(dir.path());
+        let nested = root.join("a/b");
+        std::fs::create_dir_all(&nested).unwrap();
+        assert_eq!(project_dirs(&nested), vec![nested.clone()]);
+        std::fs::create_dir(root.join(".git")).unwrap();
+        assert_eq!(
+            project_dirs(&nested),
+            vec![root.clone(), root.join("a"), nested.clone()]
+        );
+        assert_eq!(project_dirs(&root), vec![root.clone()]);
     }
 
     #[test]
@@ -399,6 +678,7 @@ mod tests {
         let prompts = Prompts::new(
             &PromptsSettings::default(),
             &settings(&home.join("AGENTS.md"), 1000),
+            &no_dirs(),
         )
         .unwrap();
 
@@ -412,6 +692,8 @@ mod tests {
                 (nested.join("AGENTS.md"), "nested rule".into()),
             ],
             1000,
+            &[],
+            &empty_memory(root.to_str().unwrap()),
         );
         assert_eq!(text, expected);
         assert!(text.contains(&nested.display().to_string()));
@@ -430,6 +712,7 @@ mod tests {
         let prompts = Prompts::new(
             &PromptsSettings::default(),
             &settings(&base.join("missing.md"), 1000),
+            &no_dirs(),
         )
         .unwrap();
 
@@ -440,27 +723,38 @@ mod tests {
                 SYSTEM,
                 &ws,
                 &[(ws.join("AGENTS.md"), "ws rule".into())],
-                1000
+                1000,
+                &[],
+                &empty_memory(ws.to_str().unwrap()),
             )
         );
     }
 
     #[tokio::test]
-    async fn system_prompt_without_files_is_base_text() {
+    async fn system_prompt_without_files_has_no_instructions() {
         let dir = tempfile::tempdir().unwrap();
         let ws = canonical(dir.path());
         std::fs::create_dir_all(ws.join("sub/AGENTS.md")).unwrap();
         let prompts = Prompts::new(
             &PromptsSettings::default(),
             &settings(&ws.join("missing.md"), 1000),
+            &no_dirs(),
         )
         .unwrap();
-        let text = prompts.system_prompt(&ws.join("sub")).await;
+        let sub = ws.join("sub");
+        let text = prompts.system_prompt(&sub).await;
         assert_eq!(
             text,
-            SYSTEM.replace("{workspace}", &ws.join("sub").display().to_string())
+            format!(
+                "{}\n\n{}",
+                SYSTEM
+                    .replace("{workspace}", &sub.display().to_string())
+                    .trim_end(),
+                memory_tail(sub.to_str().unwrap())
+            )
         );
         assert!(!text.contains("# Instructions"));
+        assert!(!text.contains("# Skills"));
     }
 
     #[tokio::test]
@@ -470,11 +764,15 @@ mod tests {
         std::fs::write(ws.join("AGENTS.md"), "only once").unwrap();
         std::os::unix::fs::symlink(ws.join("AGENTS.md"), ws.join("link.md")).unwrap();
         for global in [ws.join("AGENTS.md"), ws.join("link.md")] {
-            let prompts =
-                Prompts::new(&PromptsSettings::default(), &settings(&global, 1000)).unwrap();
+            let prompts = Prompts::new(
+                &PromptsSettings::default(),
+                &settings(&global, 1000),
+                &no_dirs(),
+            )
+            .unwrap();
             let text = prompts.system_prompt(&ws).await;
             assert_eq!(text.matches("only once").count(), 1, "{text}");
-            assert_eq!(text.matches("## ").count(), 1, "{text}");
+            assert_eq!(instructions(&text).matches("## ").count(), 1, "{text}");
         }
     }
 
@@ -489,33 +787,94 @@ mod tests {
         let prompts = Prompts::new(
             &PromptsSettings::default(),
             &settings(&base.join("global.md"), 6),
+            &no_dirs(),
         )
         .unwrap();
         let text = prompts.system_prompt(&ws).await;
         let expected = format!(
-            "## {}\n\nggg\n\n## {}\n\né\n",
+            "## {}\n\nggg\n\n## {}\n\né",
             base.join("global.md").display(),
             ws.join("AGENTS.md").display()
         );
-        assert!(text.ends_with(&expected), "{text}");
+        assert!(instructions(&text).ends_with(&expected), "{text}");
     }
 
     #[tokio::test]
-    async fn custom_system_prompt_gets_instructions() {
+    async fn system_prompt_lists_skills_and_notes() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = canonical(dir.path());
+        let repo = base.join("repo");
+        let ws = repo.join("sub");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::create_dir(repo.join(".git")).unwrap();
+        let dirs = dirs(&base);
+        for (root, name, description) in [
+            (base.join(".agents/skills"), "pdf", "home pdf"),
+            (repo.join(".agents/skills"), "pdf", "repo pdf"),
+            (ws.join(".agents/skills"), "git-release", "Release"),
+        ] {
+            std::fs::create_dir_all(root.join(name)).unwrap();
+            std::fs::write(
+                root.join(name).join("SKILL.md"),
+                format!("---\ndescription: {description}\n---\n"),
+            )
+            .unwrap();
+        }
+        memory::write(
+            &memory::dir(&dirs, Scope::Global, &ws),
+            "style",
+            "short answers",
+            "x",
+        )
+        .await
+        .unwrap();
+        memory::write(
+            &memory::dir(&dirs, Scope::Project, &repo),
+            "db",
+            "uses sqlite",
+            "y",
+        )
+        .await
+        .unwrap();
+        let prompts = Prompts::new(
+            &PromptsSettings::default(),
+            &settings(&base.join("missing.md"), 1000),
+            &dirs,
+        )
+        .unwrap();
+        let text = prompts.system_prompt(&ws).await;
+        let tail = format!(
+            "# Skills\n\n{SKILLS_NOTE}\n\n- git-release: Release\n- pdf: repo pdf\n\n# Memory\n\n{MEMORY_NOTE}\n\n## Global\n\n- style: short answers\n\n## Project {}\n\n- db: uses sqlite\n",
+            repo.display()
+        );
+        assert!(text.ends_with(&tail), "{text}");
+    }
+
+    #[tokio::test]
+    async fn custom_system_prompt_gets_all_sections() {
         let dir = tempfile::tempdir().unwrap();
         let ws = canonical(dir.path());
         std::fs::write(ws.join("s.md"), "custom {workspace}").unwrap();
         std::fs::write(ws.join("AGENTS.md"), "rule").unwrap();
+        std::fs::create_dir_all(ws.join(".agents/skills/pdf")).unwrap();
+        std::fs::write(
+            ws.join(".agents/skills/pdf/SKILL.md"),
+            "---\ndescription: Read PDFs\n---\n",
+        )
+        .unwrap();
         let prompts = Prompts::new(
             &PromptsSettings {
                 system: Some(ws.join("s.md")),
                 compaction: None,
             },
             &settings(&ws.join("missing.md"), 1000),
+            &no_dirs(),
         )
         .unwrap();
         let text = prompts.system_prompt(&ws).await;
         assert!(text.starts_with(&format!("custom {}\n\n# Instructions", ws.display())));
-        assert!(text.ends_with("\n\nrule\n"));
+        assert!(text.contains("\n\nrule\n\n# Skills\n\n"), "{text}");
+        assert!(text.contains("- pdf: Read PDFs\n\n# Memory\n\n"), "{text}");
+        assert!(text.ends_with(&memory_tail(ws.to_str().unwrap())), "{text}");
     }
 }

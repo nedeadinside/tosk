@@ -6,6 +6,7 @@ title tosk-core::memory
 enum Scope <<serde, snake_case>> {
   Global
   Project
+  +as_str(self) -> &'static str
 }
 
 class Note <<struct>> {
@@ -32,9 +33,11 @@ class "memory (module)" as module <<functions>> {
 }
 
 class Dirs <<config>>
+class "skills (module)" as skills <<skills>>
 
 MemorySnapshot *-- Note
 Note *-- Scope
 module ..> MemorySnapshot
 module ..> Dirs
+module ..> skills : split_front_matter,\none_line
 @enduml
