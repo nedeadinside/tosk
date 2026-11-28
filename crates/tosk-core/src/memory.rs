@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::config::Dirs;
 use crate::prompts::project_root;
+use crate::skills::{one_line, split_front_matter};
 
 const MAX_NAME: usize = 64;
 
@@ -33,11 +34,6 @@ pub struct MemorySnapshot {
 struct Header<'a> {
     name: &'a str,
     description: &'a str,
-}
-
-#[derive(Deserialize)]
-struct Parsed {
-    description: Option<String>,
 }
 
 /// Returns the notes directory of a scope for a workspace.
@@ -221,29 +217,8 @@ fn note_path(dir: &Path, name: &str) -> io::Result<PathBuf> {
 /// - `text`: note file contents.
 /// - returns: description and the rest of the file, `None` without valid front matter.
 fn parse(text: &str) -> Option<(String, &str)> {
-    let rest = text
-        .strip_prefix("---\n")
-        .or_else(|| text.strip_prefix("---\r\n"))?;
-    let mut offset = 0;
-    for line in rest.split_inclusive('\n') {
-        if line.trim_end() == "---" {
-            let parsed: Parsed = serde_yaml_ng::from_str(&rest[..offset]).ok()?;
-            return Some((one_line(&parsed.description?), &rest[offset + line.len()..]));
-        }
-        offset += line.len();
-    }
-    None
-}
-
-/// Replaces line breaks with spaces and trims the result.
-///
-/// - `text`: text that may span several lines.
-/// - returns: the text on one line.
-pub(crate) fn one_line(text: &str) -> String {
-    text.replace("\r\n", "\n")
-        .replace(['\r', '\n'], " ")
-        .trim()
-        .to_string()
+    let (front, body) = split_front_matter(text)?;
+    Some((front.description?, body))
 }
 
 #[cfg(test)]

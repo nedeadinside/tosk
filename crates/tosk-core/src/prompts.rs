@@ -112,20 +112,34 @@ pub(crate) fn project_root(workspace: &Path) -> PathBuf {
         .to_path_buf()
 }
 
+/// Lists the directories from the project root down to the workspace.
+///
+/// - `workspace`: session workspace path.
+/// - returns: directories, project root first.
+pub(crate) fn project_dirs(workspace: &Path) -> Vec<PathBuf> {
+    let root = project_root(workspace);
+    let mut dirs: Vec<PathBuf> = workspace
+        .ancestors()
+        .take_while(|dir| *dir != root)
+        .map(Path::to_path_buf)
+        .collect();
+    dirs.push(root);
+    dirs.reverse();
+    dirs
+}
+
 /// Lists the instruction file candidates from the global file down to the workspace.
 ///
 /// - `global`: global instructions file.
 /// - `workspace`: session workspace path.
 /// - returns: candidate paths in prompt order.
 fn instruction_paths(global: &Path, workspace: &Path) -> Vec<PathBuf> {
-    let root = project_root(workspace);
-    let mut dirs: Vec<&Path> = workspace
-        .ancestors()
-        .take_while(|dir| *dir != root)
-        .collect();
-    dirs.push(&root);
     let mut paths = vec![global.to_path_buf()];
-    paths.extend(dirs.iter().rev().map(|dir| dir.join(AGENTS_FILE)));
+    paths.extend(
+        project_dirs(workspace)
+            .iter()
+            .map(|dir| dir.join(AGENTS_FILE)),
+    );
     paths
 }
 
@@ -357,6 +371,21 @@ mod tests {
         assert_eq!(project_root(&nested), root.join("a"));
         std::fs::create_dir(nested.join(".git")).unwrap();
         assert_eq!(project_root(&nested), nested);
+    }
+
+    #[test]
+    fn project_dirs_go_from_root_to_workspace() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = canonical(dir.path());
+        let nested = root.join("a/b");
+        std::fs::create_dir_all(&nested).unwrap();
+        assert_eq!(project_dirs(&nested), vec![nested.clone()]);
+        std::fs::create_dir(root.join(".git")).unwrap();
+        assert_eq!(
+            project_dirs(&nested),
+            vec![root.clone(), root.join("a"), nested.clone()]
+        );
+        assert_eq!(project_dirs(&root), vec![root.clone()]);
     }
 
     #[test]
