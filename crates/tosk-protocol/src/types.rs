@@ -34,7 +34,9 @@ impl FromStr for SessionId {
 pub struct SessionInfo {
     pub id: SessionId,
     pub workspace: PathBuf,
+    pub title: Option<String>,
     pub created_at: i64,
+    pub updated_at: i64,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -142,9 +144,37 @@ mod tests {
             SessionInfo {
                 id: id(),
                 workspace: "/home/user/project".into(),
+                title: Some("fix the build".into()),
                 created_at: 1700000000,
+                updated_at: 1700000060,
             },
-            json!({"id": ID, "workspace": "/home/user/project", "created_at": 1700000000}),
+            json!({
+                "id": ID,
+                "workspace": "/home/user/project",
+                "title": "fix the build",
+                "created_at": 1700000000,
+                "updated_at": 1700000060
+            }),
+        );
+    }
+
+    #[test]
+    fn session_info_without_title_json() {
+        check(
+            SessionInfo {
+                id: id(),
+                workspace: "/home/user/project".into(),
+                title: None,
+                created_at: 1700000000,
+                updated_at: 1700000000,
+            },
+            json!({
+                "id": ID,
+                "workspace": "/home/user/project",
+                "title": null,
+                "created_at": 1700000000,
+                "updated_at": 1700000000
+            }),
         );
     }
 

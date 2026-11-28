@@ -736,7 +736,9 @@ mod tests {
             json!([{
                 "id": session.to_string(),
                 "workspace": h.workspace,
+                "title": null,
                 "created_at": created_at,
+                "updated_at": created_at,
             }])
         );
         assert_eq!(c.result("session/history", sid(session)).await, json!([]));

@@ -609,13 +609,17 @@ mod tests {
 
     #[test]
     fn list_and_history_results_decode() {
-        let list = json!([{"id": ID, "workspace": "/w", "created_at": 1}]);
+        let list = json!([
+            {"id": ID, "workspace": "/w", "title": "hi", "created_at": 1, "updated_at": 2}
+        ]);
         assert_eq!(
             serde_json::from_value::<Vec<SessionInfo>>(list).unwrap(),
             vec![SessionInfo {
                 id: sid(),
                 workspace: "/w".into(),
+                title: Some("hi".into()),
                 created_at: 1,
+                updated_at: 2,
             }]
         );
         let history = json!([{"type": "user", "text": "hi"}]);
