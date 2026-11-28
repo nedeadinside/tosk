@@ -8,6 +8,7 @@ mod feed;
 mod files;
 mod keys;
 mod markdown;
+mod popup;
 mod tab;
 #[cfg(test)]
 mod testing;

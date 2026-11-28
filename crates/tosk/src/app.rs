@@ -2,21 +2,24 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use crossterm::event::Event;
+use crossterm::event::{Event, KeyCode, KeyEvent};
 use serde_json::Value;
 use tosk_protocol::rpc::{
     ClientRequest, CreateParams, CreateResult, ErrorCode, Outcome, Response, RpcError, SendParams,
     ServerMessage, ServerNotification, SessionParams,
 };
-use tosk_protocol::types::{self, Message, RewindMode};
+use tosk_protocol::types::{self, Message, RewindMode, SessionInfo};
 
 use crate::event::{AppEvent, Effect};
 use crate::feed::{self, PreviewKind};
 use crate::keys::{self, Action, Focus, PopupKind};
+use crate::popup::{self, FilesPopup, Picker};
 use crate::tab::{Tab, TabId, TabState};
 
 const FLASH: Duration = Duration::from_secs(4);
 const DOUBLE_PRESS: Duration = Duration::from_secs(2);
+const OPEN_RETRY: Duration = Duration::from_millis(200);
+const OPEN_RETRIES: u32 = 25;
 const CLOSE_RUNNING: &str =
     "turn is running and stops unless another client has this session open. close? y/n";
 
@@ -56,6 +59,9 @@ pub struct Flash {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Popup {
+    Files(FilesPopup),
+    Commands { selected: usize },
+    Sessions(Picker),
     Confirm(Confirm),
     Help,
 }
@@ -137,15 +143,15 @@ impl App {
             AppEvent::Server(ServerMessage::Notification(n)) => match n.body {
                 ServerNotification::Event(event) => self.session_event(event, now),
             },
-            AppEvent::Tick => {
-                self.tick(now);
+            AppEvent::Tick => self.tick(now),
+            AppEvent::Files { workspace, paths } => {
+                self.files_listed(workspace, paths);
                 Vec::new()
             }
             AppEvent::Resize
             | AppEvent::Disconnected
             | AppEvent::Connected
-            | AppEvent::ConnectFailed(_)
-            | AppEvent::Files { .. } => Vec::new(),
+            | AppEvent::ConnectFailed(_) => Vec::new(),
         }
     }
 
@@ -161,7 +167,11 @@ impl App {
     /// - `_now`: current time.
     /// - returns: the check result.
     pub fn needs_tick(&self, _now: Instant) -> bool {
-        self.flash.is_some() || self.tabs.iter().any(Tab::spinning)
+        self.flash.is_some()
+            || self
+                .tabs
+                .iter()
+                .any(|t| t.spinning() || t.retry_at.is_some())
     }
 
     /// Gives the tabs.
@@ -236,6 +246,9 @@ impl App {
     /// - returns: the popup kind.
     fn popup_kind(&self) -> Option<PopupKind> {
         self.popup.as_ref().map(|p| match p {
+            Popup::Files(_) => PopupKind::Files,
+            Popup::Commands { .. } => PopupKind::Commands,
+            Popup::Sessions(_) => PopupKind::Sessions,
             Popup::Confirm(_) => PopupKind::Confirm,
             Popup::Help => PopupKind::Help,
         })
@@ -272,14 +285,34 @@ impl App {
     /// - `now`: current time.
     /// - returns: effects to run.
     fn act(&mut self, event: &Event, now: Instant) -> Vec<Effect> {
+        let action = keys::action(event, self.focus, self.popup_kind());
+        self.run(action, now)
+    }
+
+    /// Performs an action.
+    ///
+    /// - `action`: the action.
+    /// - `now`: current time.
+    /// - returns: effects to run.
+    fn run(&mut self, action: Action, now: Instant) -> Vec<Effect> {
         let page = usize::from(self.feed_rows.max(1));
         let count = self.tabs.len();
-        match keys::action(event, self.focus, self.popup_kind()) {
+        match action {
             Action::Send => return self.enter(now),
             Action::Escape => return self.escape(now),
             Action::CloseTab => return self.close_current(),
             Action::CtrlC => return self.ctrl_c(now),
             Action::Yes => return self.confirm(),
+            Action::Quit => return self.quit(),
+            Action::Sessions => return self.sessions(),
+            Action::PopupPick => return self.pick(now),
+            Action::PopupUp => self.popup_step(false),
+            Action::PopupDown => self.popup_step(true),
+            Action::PopupTab => {
+                if let Some(Popup::Sessions(picker)) = &mut self.popup {
+                    picker.toggle();
+                }
+            }
             Action::Copy => {
                 if let Some(block) = self.tab().cursor_block() {
                     return vec![Effect::Copy(feed::copy_text(&block))];
@@ -338,20 +371,13 @@ impl App {
                 tab.scroll = None;
             }
             Action::Fold => self.tab().toggle_fold(),
-            Action::Text(key) => {
-                self.tab().input.input(key);
-            }
+            Action::Text(key) => return self.text_key(key),
             Action::TypeInto(key) => {
                 self.focus_input();
-                self.tab().input.input(key);
+                return self.text_key(key);
             }
             Action::GoTab(_)
-            | Action::Sessions
             | Action::Rewind
-            | Action::PopupUp
-            | Action::PopupDown
-            | Action::PopupPick
-            | Action::PopupTab
             | Action::PopupLeft
             | Action::PopupRight
             | Action::Click { .. }
@@ -381,11 +407,16 @@ impl App {
     /// - returns: effects to run.
     fn enter(&mut self, now: Instant) -> Vec<Effect> {
         let connected = self.connected;
-        let tab = self.tab();
-        let text = tab.text();
+        let text = self.tab().text();
         if text.trim().is_empty() {
             return Vec::new();
         }
+        let text = match text.strip_prefix('/') {
+            Some(rest) if rest.starts_with('/') => rest.to_string(),
+            Some(_) => return self.slash(&text, now),
+            None => text,
+        };
+        let tab = self.tab();
         match tab.state {
             TabState::Disconnected => self.show("not connected", false, now),
             _ if !connected => self.show("not connected", false, now),
@@ -472,6 +503,9 @@ impl App {
             tab.input.clear();
             tab.input_history = None;
             self.last_ctrl_c = None;
+            if matches!(self.popup, Some(Popup::Files(_) | Popup::Commands { .. })) {
+                self.popup = None;
+            }
             return Vec::new();
         }
         match self.last_ctrl_c.take() {
@@ -589,11 +623,16 @@ impl App {
     /// Handles a tick.
     ///
     /// - `now`: current time.
-    fn tick(&mut self, now: Instant) {
+    /// - returns: effects to run.
+    fn tick(&mut self, now: Instant) -> Vec<Effect> {
         self.changed = self.needs_tick(now);
         if self.flash.as_ref().is_some_and(|f| now >= f.until) {
             self.flash = None;
         }
+        let due: Vec<usize> = (0..self.tabs.len())
+            .filter(|&i| self.tabs[i].retry_at.is_some_and(|at| now >= at))
+            .collect();
+        due.into_iter().flat_map(|i| self.open(i)).collect()
     }
 
     /// Routes a session event to its tab.
@@ -647,7 +686,11 @@ impl App {
                 }
                 Vec::new()
             }
-            Pending::Rewind { .. } | Pending::List | Pending::Close => Vec::new(),
+            Pending::List => {
+                self.listed(result, now);
+                Vec::new()
+            }
+            Pending::Rewind { .. } | Pending::Close => Vec::new(),
         }
     }
 
@@ -704,12 +747,23 @@ impl App {
         let Some(i) = self.index(id) else {
             return Vec::new();
         };
-        match (result, self.tabs[i].session) {
-            (Ok(_), Some(session_id)) => vec![self.request(
-                ClientRequest::History(SessionParams { session_id }),
-                Pending::History { tab: id, upto: 0 },
-            )],
+        let tab = &mut self.tabs[i];
+        match (result, tab.session) {
+            (Ok(_), Some(session_id)) => {
+                tab.open_retries = 0;
+                vec![self.request(
+                    ClientRequest::History(SessionParams { session_id }),
+                    Pending::History { tab: id, upto: 0 },
+                )]
+            }
             (Ok(_), None) => Vec::new(),
+            (Err(error), _)
+                if error.code == ErrorCode::Busy as i32 && tab.open_retries < OPEN_RETRIES =>
+            {
+                tab.open_retries += 1;
+                tab.retry_at = Some(now + OPEN_RETRY);
+                Vec::new()
+            }
             (Err(error), _) => {
                 self.remove(i);
                 self.show(error.message, true, now);
@@ -750,16 +804,12 @@ impl App {
                 Vec::new()
             }
             Err(error) if error.code == ErrorCode::NotOpen as i32 && tab.pending_text.is_none() => {
-                let Some(session_id) = tab.session else {
+                if tab.session.is_none() {
                     return Vec::new();
-                };
+                }
                 tab.drop_sent(&text);
                 tab.pending_text = Some(text);
-                tab.state = TabState::Opening;
-                vec![self.request(
-                    ClientRequest::Open(SessionParams { session_id }),
-                    Pending::Open { tab: id },
-                )]
+                self.open(i)
             }
             Err(error) => {
                 tab.pending_text = None;
@@ -811,6 +861,214 @@ impl App {
                 Vec::new()
             }
         }
+    }
+
+    /// Sends `session/open` for a tab.
+    ///
+    /// - `index`: tab index.
+    /// - returns: effects to run.
+    fn open(&mut self, index: usize) -> Vec<Effect> {
+        let tab = &mut self.tabs[index];
+        tab.retry_at = None;
+        let Some(session_id) = tab.session else {
+            return Vec::new();
+        };
+        tab.state = TabState::Opening;
+        let id = tab.id;
+        vec![self.request(
+            ClientRequest::Open(SessionParams { session_id }),
+            Pending::Open { tab: id },
+        )]
+    }
+
+    /// Runs a slash command typed in the input.
+    ///
+    /// - `text`: input text.
+    /// - `now`: current time.
+    /// - returns: effects to run.
+    fn slash(&mut self, text: &str, now: Instant) -> Vec<Effect> {
+        match popup::command(text) {
+            Ok(action) => self.command(action, now),
+            Err(name) => {
+                self.show(format!("unknown command {name}"), false, now);
+                Vec::new()
+            }
+        }
+    }
+
+    /// Clears the input and runs a command.
+    ///
+    /// - `action`: the command action.
+    /// - `now`: current time.
+    /// - returns: effects to run.
+    fn command(&mut self, action: Action, now: Instant) -> Vec<Effect> {
+        let tab = self.tab();
+        tab.input.clear();
+        tab.input_history = None;
+        self.popup = None;
+        self.run(action, now)
+    }
+
+    /// Opens the session picker.
+    ///
+    /// - returns: effects to run.
+    fn sessions(&mut self) -> Vec<Effect> {
+        self.popup = Some(Popup::Sessions(Picker::default()));
+        vec![self.request(ClientRequest::List, Pending::List)]
+    }
+
+    /// Handles the `session/list` response.
+    ///
+    /// - `result`: response result.
+    /// - `now`: current time.
+    fn listed(&mut self, result: Result<Value, RpcError>, now: Instant) {
+        let result =
+            result.and_then(|v| serde_json::from_value::<Vec<SessionInfo>>(v).map_err(bad_result));
+        let Some(Popup::Sessions(picker)) = &mut self.popup else {
+            return;
+        };
+        match result {
+            Ok(sessions) => picker.sessions = Some(sessions),
+            Err(error) => {
+                self.popup = None;
+                self.show(error.message, true, now);
+            }
+        }
+    }
+
+    /// Types a key into the input or the picker query.
+    ///
+    /// - `key`: the key event.
+    /// - returns: effects to run.
+    fn text_key(&mut self, key: KeyEvent) -> Vec<Effect> {
+        if let Some(Popup::Sessions(picker)) = &mut self.popup {
+            picker.type_key(key);
+            return Vec::new();
+        }
+        let tab = &mut self.tabs[self.current];
+        tab.input.input(key);
+        let text = tab.text();
+        let (row, col) = (tab.input.cursor().0, tab.input.cursor().1);
+        let line = &tab.input.lines()[row];
+        let cached = self.files.get(&tab.workspace).map(Vec::as_slice);
+        match &mut self.popup {
+            Some(Popup::Files(files)) => match files.query(line, col) {
+                Some(query) => files.filter(&query, cached.unwrap_or_default()),
+                None => self.popup = None,
+            },
+            Some(Popup::Commands { selected }) if popup::is_command(&text) => {
+                *selected = (*selected).min(popup::commands(&text).len().saturating_sub(1));
+            }
+            Some(Popup::Commands { .. }) => self.popup = None,
+            Some(_) => {}
+            None => match key.code {
+                KeyCode::Char('@') => {
+                    if let Some(start) = popup::at_sign(line, col) {
+                        self.popup = Some(Popup::Files(FilesPopup::new(start, cached)));
+                        return vec![Effect::ListFiles(tab.workspace.clone())];
+                    }
+                }
+                KeyCode::Char('/') if text == "/" => {
+                    self.popup = Some(Popup::Commands { selected: 0 });
+                }
+                _ => {}
+            },
+        }
+        Vec::new()
+    }
+
+    /// Stores a workspace file list and refreshes the file popup.
+    ///
+    /// - `workspace`: workspace directory.
+    /// - `paths`: relative paths.
+    fn files_listed(&mut self, workspace: PathBuf, paths: Vec<String>) {
+        let tab = &self.tabs[self.current];
+        if tab.workspace == workspace
+            && let Some(Popup::Files(files)) = &mut self.popup
+        {
+            let (row, col) = (tab.input.cursor().0, tab.input.cursor().1);
+            if let Some(query) = files.query(&tab.input.lines()[row], col) {
+                files.indexing = false;
+                files.filter(&query, &paths);
+            }
+        }
+        self.files.insert(workspace, paths);
+    }
+
+    /// Moves the choice in the open popup.
+    ///
+    /// - `down`: direction.
+    fn popup_step(&mut self, down: bool) {
+        let text = self.tabs[self.current].text();
+        match &mut self.popup {
+            Some(Popup::Files(files)) => {
+                files.selected = popup::step(files.selected, files.matches.len(), down);
+            }
+            Some(Popup::Commands { selected }) => {
+                *selected = popup::step(*selected, popup::commands(&text).len(), down);
+            }
+            Some(Popup::Sessions(picker)) => picker.step(down, &self.launch_dir),
+            _ => {}
+        }
+    }
+
+    /// Picks the choice in the open popup.
+    ///
+    /// - `now`: current time.
+    /// - returns: effects to run.
+    fn pick(&mut self, now: Instant) -> Vec<Effect> {
+        match self.popup.take() {
+            Some(Popup::Files(files)) => {
+                let Some(path) = files.chosen() else {
+                    self.popup = Some(Popup::Files(files));
+                    return Vec::new();
+                };
+                let path = format!("@{path} ");
+                let input = &mut self.tabs[self.current].input;
+                for _ in files.start..input.cursor().1 {
+                    input.delete_char();
+                }
+                input.insert_str(path);
+                Vec::new()
+            }
+            Some(Popup::Commands { selected }) => {
+                let text = self.tab().text();
+                match popup::commands(&text).get(selected) {
+                    Some(&(_, action)) => self.command(action, now),
+                    None => {
+                        self.popup = Some(Popup::Commands { selected });
+                        self.slash(&text, now)
+                    }
+                }
+            }
+            Some(Popup::Sessions(picker)) => self.open_picked(picker),
+            other => {
+                self.popup = other;
+                Vec::new()
+            }
+        }
+    }
+
+    /// Opens the session chosen in the picker.
+    ///
+    /// - `picker`: the picker.
+    /// - returns: effects to run.
+    fn open_picked(&mut self, picker: Picker) -> Vec<Effect> {
+        let Some(info) = picker.chosen(&self.launch_dir).cloned() else {
+            self.popup = Some(Popup::Sessions(picker));
+            return Vec::new();
+        };
+        if let Some(i) = self.tabs.iter().position(|t| t.session == Some(info.id)) {
+            self.switch(i);
+            return Vec::new();
+        }
+        let mut tab = Tab::new(self.next_tab, info.workspace, TabState::Opening);
+        self.next_tab += 1;
+        tab.session = Some(info.id);
+        tab.title = info.title;
+        self.tabs.push(tab);
+        self.switch(self.tabs.len() - 1);
+        self.open(self.current)
     }
 }
 

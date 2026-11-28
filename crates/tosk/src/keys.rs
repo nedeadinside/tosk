@@ -30,6 +30,7 @@ pub enum Action {
     GoTab(usize),
     Sessions,
     Help,
+    Quit,
     CtrlC,
     PageUp,
     PageDown,

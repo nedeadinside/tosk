@@ -5,6 +5,7 @@ use ignore::WalkBuilder;
 
 pub const MAX_FILES: usize = 50_000;
 
+#[derive(Debug, Clone, PartialEq)]
 pub struct Match {
     pub path: String,
     pub indices: Vec<usize>,
@@ -64,17 +65,31 @@ pub fn best(query: &str, paths: &[String], limit: usize) -> Vec<Match> {
             })
             .collect();
     }
+    rank(query, paths)
+        .into_iter()
+        .take(limit)
+        .map(|(i, indices)| Match {
+            path: paths[i].clone(),
+            indices,
+        })
+        .collect()
+}
+
+/// Ranks texts against a fuzzy query.
+///
+/// - `query`: search text.
+/// - `texts`: candidate texts.
+/// - returns: matching text indices with matched char indices.
+pub fn rank(query: &str, texts: &[String]) -> Vec<(usize, Vec<usize>)> {
     let config = Config::default().max_typos(Some(0));
     let mut matcher = Matcher::new(query, &config);
-    let mut found = matcher.match_list_indices(paths);
+    let mut found = matcher.match_list_indices(texts);
     found.sort_by(|a, b| b.score.cmp(&a.score).then(a.index.cmp(&b.index)));
     found
         .into_iter()
-        .take(limit)
         .map(|m| {
-            let path = paths[m.index as usize].clone();
-            let indices = char_indices(&path, &m.indices);
-            Match { path, indices }
+            let i = m.index as usize;
+            (i, char_indices(&texts[i], &m.indices))
         })
         .collect()
 }

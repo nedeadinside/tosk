@@ -43,6 +43,7 @@ pub struct Tab {
     pub cursor: Option<usize>,
     pub folds: HashMap<BlockKey, bool>,
     pub open_retries: u32,
+    pub retry_at: Option<Instant>,
     pub turns_ended: u64,
     pub pending_text: Option<String>,
 }
@@ -75,6 +76,7 @@ impl Tab {
             cursor: None,
             folds: HashMap::new(),
             open_retries: 0,
+            retry_at: None,
             turns_ended: 0,
             pending_text: None,
         }
