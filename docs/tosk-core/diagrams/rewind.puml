@@ -1,0 +1,67 @@
+@startuml rewind
+!theme plain
+skinparam shadowing false
+hide footbox
+
+title tosk-core: rewind
+
+participant client
+participant toskd
+participant runtime
+participant agent
+participant session
+participant "File system" as files
+database Database as db
+
+client -> toskd ++ : session/rewind {session_id, index, mode}
+break session not opened by this connection
+  toskd --> client : error NotOpen
+end
+toskd -> runtime ++ : rewind(session_id, index, mode)
+break not active / loading, running, closing, rewinding / shutting down
+  runtime --> toskd : NotActive / Busy / ShuttingDown
+  toskd --> client : error NotOpen / Busy / ShuttingDown
+end
+runtime ->> agent : AgentRequest::Rewind(index, mode, reply)
+break agent gone
+  runtime -> runtime : remove state
+  runtime --> toskd : NotActive
+  toskd --> client : error NotOpen
+end
+runtime -> runtime : state = Rewinding,\nspawn task that waits for the reply
+
+activate agent
+agent -> session ++ : rewind(index, mode)
+session -> db : ids and kinds of all messages,\ntext of the target
+break out of range, not a user message,\nor the repeated question after a compaction
+  session --> agent : InvalidIndex
+end
+opt mode All / Files
+  session -> db : earliest backup of each path\nwith message_id >= target
+  loop each path, sorted
+    session -> files : write content (parent dirs created)\nor remove the file if content is NULL
+  end
+  break io error
+    session --> agent : Io, database not touched
+  end
+end
+session -> db : transaction: messages with id >= target (All / Conversation),\nbackups with message_id >= target, updated_at (All / Conversation)
+opt mode All / Conversation
+  session -> db : history from the last compaction
+  session -> session : recount tokens
+end
+return Rewound {text, files} | error
+
+opt ok
+  agent ->> runtime : event(rewound)
+  runtime ->> toskd : event(rewound)
+  toskd ->> client : session/event rewound\n(every subscriber)
+end
+agent -->> runtime : reply, Command::Rewound
+deactivate agent
+runtime -> runtime : state = Idle
+runtime --> toskd -- : Rewound | error
+toskd --> client -- : {text, files} | error InvalidParams / Internal
+client -> toskd ++ : session/history {session_id}
+toskd --> client -- : [Message]
+@enduml

@@ -24,6 +24,7 @@ JSON-RPC 2.0 types shared by `toskd` and `tosk`. The crate does no IO besides re
 | `session/send` | `{session_id, text}` | `null` | `NotOpen`, `Busy`, `ShuttingDown` |
 | `session/cancel` | `{session_id}` | `null` | `NotOpen`, `ShuttingDown` |
 | `session/close` | `{session_id}` | `null` | `NotOpen` |
+| `session/rewind` | `{session_id, index, mode}` | `{text, files}` | `NotOpen`, `Busy`, `InvalidParams`, `ShuttingDown` |
 | `session/list` | omitted | `[SessionInfo]` | |
 | `session/history` | `{session_id}` | `[Message]` | `NotFound` |
 
@@ -37,6 +38,13 @@ Any method can also return `Internal`.
 - `session/close` responds right away and does not wait until the session is actually closed.
 - `session/list` returns sessions with the newest activity first. `title` is the first line of the first user message, trimmed, at most 100 characters, or `null` if the session has no user message. `created_at` and `updated_at` are unix seconds; `updated_at` is the time of the last stored message, or `created_at` if there is none.
 - `session/history` returns every stored message, including those before compactions. After a compaction the last user message appears twice: once before `compaction` and once right after it. The client hides the repeat that follows a `compaction` message.
+- `session/rewind` rolls the session back to one of the user's messages. That message and everything after it are deleted, and files that `edit_file` and `write_file` changed since then are restored. There is no redo. Details are in the `tosk-core` docs (Rewind).
+- `index` is a position in the `session/history` array. It must point to a `user` message that does not directly follow a `compaction` message. Otherwise, or if it is out of range, the error is `InvalidParams`.
+- `mode` is `"all"` (messages and files), `"conversation"` (messages only, files not touched) or `"files"` (files only, messages stay).
+- `text` is the text of that user message, in every mode. The client puts it back into the input in `all` and `conversation` mode. `files` are the absolute paths that were written back or deleted, sorted; empty in `conversation` mode.
+- `session/rewind` returns `Busy` while a turn is running, or while the session is loading, closing or being rewound. The client does not retry.
+- Changes made through `shell` are never restored.
+- Files are restored before messages are deleted. If writing a file fails, the error is `Internal`, no message or backup is deleted, and files written before the failure stay written. Database errors are `Internal` too.
 
 ## Subscriptions
 
@@ -44,7 +52,7 @@ Any method can also return `Internal`.
 
 - `session/create` and `session/open` subscribe the connection to the session. Opening a session twice from the same connection still makes one subscription.
 - `session/close` unsubscribes the connection. When the last subscriber leaves, `toskd` closes the session in `tosk-core`. A closed connection counts as `session/close` for every session it opened.
-- `session/send`, `session/cancel` and `session/close` work only on sessions this connection has opened. Otherwise they return `NotOpen`.
+- `session/send`, `session/cancel`, `session/close` and `session/rewind` work only on sessions this connection has opened. Otherwise they return `NotOpen`.
 - `session/list` and `session/history` work without a subscription.
 - Events are sent only to subscribers and are not replayed.
 - Events can arrive before the `session/open` response, and after the `session/close` response or a failed `session/open`. The client ignores events of sessions it has not opened or has already closed.
@@ -56,6 +64,7 @@ Any method can also return `Internal`.
 - `session/history` is the source of truth. Events are only a live preview of the running turn.
 - After `session/open` the client draws `session/history`. Events that arrive later are drawn below it as a preview.
 - On every `turn_*` event the client drops the preview and reloads `session/history`.
+- On `rewound` the client does the same. Every subscriber gets it, including the client that called `session/rewind`, so all clients of the session redraw the shorter history.
 - This covers two cases. First, a client that joins in the middle of a turn misses the start of the answer, and the reload fills it in. Second, the agent stores the assistant message before `turn_finished` is sent, so a fresh `session/history` can already hold text whose chunks are still on the way. The reload removes the duplicate.
 
 ## Events
@@ -73,9 +82,11 @@ The server sends every event as a `session/event` notification. Its `params` is 
 | `turn_finished` | |
 | `turn_cancelled` | |
 | `turn_failed` | `error` |
+| `rewound` | |
 
 - Events of one session arrive in the order `tosk-core` produced them.
 - Every turn ends with exactly one `turn_*` event.
+- `rewound` is sent after a successful `session/rewind`. It is not part of a turn.
 
 ## Paths
 
@@ -92,10 +103,10 @@ The server sends every event as a `session/event` notification. Its `params` is 
 | -32700 | `ParseError` | the line is not valid JSON |
 | -32600 | `InvalidRequest` | valid JSON but not a request: missing `jsonrpc: "2.0"`, `id` or `method`, or a batch |
 | -32601 | `MethodNotFound` | unknown `method` |
-| -32602 | `InvalidParams` | `params` do not match the method |
-| -32603 | `Internal` | any other `RuntimeError`: config, prompt, LLM, database |
+| -32602 | `InvalidParams` | `params` do not match the method, or `SessionError::InvalidIndex` from `session/rewind` |
+| -32603 | `Internal` | any other `RuntimeError`: config, prompt, LLM, database, file IO of a rewind |
 | -32001 | `NotOpen` | the connection has not opened the session, or `RuntimeError::NotActive` |
-| -32002 | `Busy` | `RuntimeError::Busy`: a turn is running, or the session is loading or closing |
+| -32002 | `Busy` | `RuntimeError::Busy`: a turn is running, or the session is loading, closing or being rewound |
 | -32003 | `ShuttingDown` | `RuntimeError::ShuttingDown` |
 | -32004 | `NotFound` | `SessionError::NotFound` |
 | -32005 | `InvalidWorkspace` | `SessionError::InvalidWorkspace` |
@@ -115,6 +126,8 @@ Client to server:
 {"jsonrpc":"2.0","id":2,"method":"session/send","params":{"session_id":"7f0c…","text":"hi"}}
 {"jsonrpc":"2.0","id":3,"method":"session/list"}
 {"jsonrpc":"2.0","id":4,"method":"session/send","params":{"session_id":"7f0c…","text":"and now?"}}
+{"jsonrpc":"2.0","id":5,"method":"session/rewind","params":{"session_id":"7f0c…","index":0,"mode":"all"}}
+{"jsonrpc":"2.0","id":6,"method":"session/rewind","params":{"session_id":"7f0c…","index":1,"mode":"files"}}
 ```
 
 Server to client:
@@ -127,6 +140,9 @@ Server to client:
 {"jsonrpc":"2.0","id":3,"result":[{"id":"7f0c…","workspace":"/home/user/project","title":"hi","created_at":1700000000,"updated_at":1700000005}]}
 {"jsonrpc":"2.0","method":"session/event","params":{"session_id":"7f0c…","kind":{"type":"turn_finished"}}}
 {"jsonrpc":"2.0","id":4,"error":{"code":-32002,"message":"session is busy"}}
+{"jsonrpc":"2.0","method":"session/event","params":{"session_id":"7f0c…","kind":{"type":"rewound"}}}
+{"jsonrpc":"2.0","id":5,"result":{"text":"hi","files":["/home/user/project/a.rs"]}}
+{"jsonrpc":"2.0","id":6,"error":{"code":-32602,"message":"runtime session: invalid message index"}}
 ```
 
 ## Classes
@@ -140,7 +156,7 @@ Request, response and notification envelopes.
 - `toskd` reads a line with `Request::parse`, then turns it into `ClientRequest` with `from_request`. Unknown `method` gives `MethodNotFound`, and bad `params` give `InvalidParams`.
 - A missing `params` reads as `null`. `into_request` leaves `params` out when it is `null` (`session/list`), because JSON-RPC 2.0 allows only an object, an array, or no `params` at all.
 - `tosk` builds a request with `ClientRequest::into_request` and reads every line as `ServerMessage`.
-- `Response` carries `result` as a raw `serde_json::Value`. The client knows which method it called and decodes the value itself: `CreateResult` for `session/create`, `Vec<SessionInfo>` for `session/list`, `Vec<Message>` for `session/history`, `()` for the rest.
+- `Response` carries `result` as a raw `serde_json::Value`. The client knows which method it called and decodes the value itself: `CreateResult` for `session/create`, `RewindResult` for `session/rewind`, `Vec<SessionInfo>` for `session/list`, `Vec<Message>` for `session/history`, `()` for the rest.
 
 ### types
 

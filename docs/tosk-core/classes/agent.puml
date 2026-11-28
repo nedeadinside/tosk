@@ -7,10 +7,11 @@ class Agent <<struct>> {
   -session: Session
   -system: String
   -deps: AgentDeps
-  -requests: mpsc::UnboundedReceiver<RunRequest>
+  -requests: mpsc::UnboundedReceiver<AgentRequest>
   +{static} new(session: Session, system: String, deps: AgentDeps) -> (Agent, AgentHandle)
   +async run(self)
   -async turn(&mut self, text: String, cancel: CancellationToken) -> TurnOutcome
+  -async rewind(&mut self, req: RewindRequest)
 }
 
 class AgentDeps <<struct, Clone>> {
@@ -22,13 +23,25 @@ class AgentDeps <<struct, Clone>> {
 }
 
 class AgentHandle <<struct>> {
-  -requests: mpsc::UnboundedSender<RunRequest>
+  -requests: mpsc::UnboundedSender<AgentRequest>
   +run(&self, req: RunRequest) -> Result<(), Gone>
+  +rewind(&self, req: RewindRequest) -> Result<(), Gone>
+}
+
+enum AgentRequest {
+  {field} Run(RunRequest)
+  {field} Rewind(RewindRequest)
 }
 
 class RunRequest <<struct>> {
   +text: String
   +cancel: CancellationToken
+}
+
+class RewindRequest <<struct>> {
+  +index: usize
+  +mode: RewindMode
+  +reply: oneshot::Sender<Result<Rewound, SessionError>>
 }
 
 class Gone <<struct, thiserror>>
@@ -49,6 +62,8 @@ class LlmClient <<llm>>
 class Prompts <<prompts>>
 class ToolRegistry <<tools>>
 class Event <<types>>
+class RewindMode <<types>>
+class Rewound <<types>>
 
 Agent *-- Session
 Agent *-- AgentDeps
@@ -56,11 +71,15 @@ AgentDeps o-- LlmClient
 AgentDeps o-- Prompts
 AgentDeps o-- ToolRegistry
 AgentDeps ..> Event
-Agent ..> RunRequest
+Agent ..> AgentRequest
+AgentRequest *-- RunRequest
+AgentRequest *-- RewindRequest
+RewindRequest ..> RewindMode
+RewindRequest ..> Rewound
 Agent ..> TurnOutcome
 TurnOutcome *-- AgentError
 Agent ..> AgentHandle : new returns
-AgentHandle ..> RunRequest
+AgentHandle ..> AgentRequest
 AgentHandle ..> Gone
 
 @enduml

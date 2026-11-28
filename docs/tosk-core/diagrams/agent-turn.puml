@@ -26,7 +26,7 @@ runtime --> API -- : accepted
 
 activate agent
 agent -> session ++ : append(user message)
-return
+return message id of the turn
 agent -> tools ++ : get tool specs
 return specs
 
@@ -53,7 +53,13 @@ loop until no tool calls or max_steps reached
   loop for each tool call
     agent ->> runtime : event(tool started)
     runtime ->> API : event(tool started)
-    agent -> tools ++ : call(name, args, workspace, cancel token)
+    agent -> tools ++ : call(name, args, workspace, cancel token,\nbackups(message id of the turn))
+    opt edit_file / write_file
+      tools -> session : backups.save(path),\nfirst one per path and turn
+      break backup failed
+        tools --> agent : error, file not touched
+      end
+    end
     return result | error
     agent -> session ++ : append(tool result)
     return

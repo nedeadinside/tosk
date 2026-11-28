@@ -12,7 +12,7 @@ Daemon that serves `tosk-core` over a Unix socket using the protocol from `docs/
 | `home` | Finds and creates `TOSK_HOME`, moves the process into it, takes the single-instance lock |
 | `hub` | Task that drains `Events`, keeps subscriptions and outbound queues of all connections, closes sessions nobody uses, stops the daemon when idle |
 | `connection` | One per client: reads request lines, calls `Runtime`, writes responses |
-| `convert` | Plain functions from `tosk-core` types to `tosk-protocol` types, and `RuntimeError` to `RpcError` |
+| `convert` | Plain functions between `tosk-core` and `tosk-protocol` types, and `RuntimeError` to `RpcError` |
 
 - `hub` never waits on `Runtime` or on a client socket, so the `Events` channel is always drained. It writes to connection queues with `try_send`, and it runs `Runtime::close` in spawned tasks.
 - Each connection handles its requests one by one. A slow `session/history` delays only that client.
@@ -97,6 +97,7 @@ Session states inside `hub`:
 - `session/close` removes the session from the connection's `opened` set, sends `Unsubscribe` and responds `null` at once. It does not wait for `Runtime::close`.
 - When a connection ends (EOF, read error, or killed by `hub`), it sends `Unregister`. `hub` removes that id from every session, whether or not it still knows the connection, so a `Subscribe` that was queued before the drop can't leave a stale subscriber.
 - `hub` serializes each `session/event` notification once and sends the same line to all subscribers. Queue lines carry no trailing newline; the writer adds `\n`.
+- `rewound` goes the same way as every other event: `convert::event` maps `EventKind::Rewound` to `rewound`, and `hub` sends it to every subscriber of the session.
 - When the idle timer fires, `hub` only cancels `stop`. It keeps running until `main` cancels `root`. The timer is armed at start and every time the last known connection leaves, and disarmed by `Register`.
 
 ## Requests
@@ -108,11 +109,12 @@ Session states inside `hub`:
 | `session/send` | `NotOpen` if not in `opened`; `Runtime::send` |
 | `session/cancel` | `NotOpen` if not in `opened`; `Runtime::cancel` |
 | `session/close` | `NotOpen` if not in `opened`; removes from `opened`; `Unsubscribe` |
+| `session/rewind` | `NotOpen` if not in `opened`; `Runtime::rewind` with `convert::core_rewind_mode(mode)`; result through `convert::rewind_result` |
 | `session/list` | `Runtime::list` |
 | `session/history` | `Runtime::history` |
 
 - Lines are read with `Request::parse`. A bad line gets an error response (see `tosk-protocol`, Errors), and the connection keeps going.
-- `RuntimeError` maps to error codes as in the protocol docs: `NotActive` becomes `NotOpen`. After an agent dies, the session stays in `opened`, `Runtime::send` returns `NotActive`, and the client calls `session/open` again, which `Runtime::open` handles as a fresh load.
+- `RuntimeError` maps to error codes as in the protocol docs: `NotActive` becomes `NotOpen`, `Session(SessionError::InvalidIndex)` becomes `InvalidParams`, `Session(SessionError::Io)` falls into `Internal`. After an agent dies, the session stays in `opened`, `Runtime::send` returns `NotActive`, and the client calls `session/open` again, which `Runtime::open` handles as a fresh load.
 
 ## Classes
 

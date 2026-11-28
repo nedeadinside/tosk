@@ -61,6 +61,13 @@ enum EventKind <<serde, tag = type, snake_case>> {
   TurnFinished
   TurnCancelled
   TurnFailed { error: String }
+  Rewound
+}
+
+enum RewindMode <<serde, snake_case>> {
+  All
+  Conversation
+  Files
 }
 
 SessionInfo *-- SessionId

@@ -31,7 +31,7 @@ home -- pHome : dir, lock, socket
 main --> conn : spawn per client
 main --> hub : spawn
 main ..> core : start, shutdown
-conn ..> core : create, open, send,\ncancel, list, history
+conn ..> core : create, open, send,\ncancel, rewind, list, history
 conn --> hub : register, subscribe,\nunsubscribe, unregister
 hub ..> core : close (spawned task)
 core ..> hub : Events
