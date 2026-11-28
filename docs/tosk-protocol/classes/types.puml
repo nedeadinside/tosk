@@ -13,7 +13,7 @@ class SessionInfo <<struct, serde>> {
   +created_at: i64
 }
 
-enum Message <<serde, tag = type>> {
+enum Message <<serde, tag = type, snake_case>> {
   User { text: String }
   Assistant { text: String, tool_calls: Vec<ToolCall>, usage: Option<Usage> }
   {field} ToolResult(ToolResult)
@@ -32,7 +32,7 @@ class ToolResult <<struct, serde>> {
   +status: ToolStatus
 }
 
-enum ToolStatus <<serde>> {
+enum ToolStatus <<serde, snake_case>> {
   Ok
   Error
   Cancelled
@@ -49,7 +49,7 @@ class Event <<struct, serde>> {
   +kind: EventKind
 }
 
-enum EventKind <<serde, tag = type>> {
+enum EventKind <<serde, tag = type, snake_case>> {
   Chunk { text: String }
   {field} ToolStarted(ToolCall)
   {field} ToolFinished(ToolResult)

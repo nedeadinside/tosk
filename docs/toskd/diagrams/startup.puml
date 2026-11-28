@@ -15,14 +15,15 @@ tosk -> tosk : connect TOSK_HOME/toskd.sock
 break connected
   tosk -> tosk : use the running daemon
 end
-tosk -> toskd ** : spawn detached,\nstdin null, stderr >> toskd.log,\nnew process group
+tosk -> tosk : create TOSK_HOME (0700),\nopen toskd.log for append
+tosk -> toskd ** : spawn detached, keep Child,\nstdin null, stdout/stderr >> toskd.log,\nnew process group
 
 toskd -> home ++ : prepare()
 home -> home : create TOSK_HOME (0700),\nchdir into it
 home -> home : try_lock toskd.lock
 break lock held by another toskd
   home --> toskd : AlreadyRunning
-  toskd -> toskd : exit 1
+  toskd -> toskd : exit 2
 end
 home -> home : remove stale toskd.sock
 home --> toskd -- : Home
@@ -38,8 +39,15 @@ core --> toskd -- : Runtime
 toskd -> hub ** : spawn run()
 toskd -> toskd : bind toskd.sock, accept loop
 
-loop every 50 ms, up to 5 s
+loop every 50 ms, up to 5 s in total
   tosk -> toskd : connect
+  alt connected
+    tosk -> tosk : stop waiting
+  else Child exited with 2
+    tosk -> tosk : spawn toskd again
+  else Child exited with other code
+    tosk -> tosk : show end of toskd.log, fail
+  end
 end
 break not connected in 5 s
   tosk -> tosk : error with path to toskd.log

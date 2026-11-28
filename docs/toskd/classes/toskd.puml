@@ -12,7 +12,7 @@ class Home <<struct>> {
 
 enum HomeError <<thiserror>> {
   NoHome
-  AlreadyRunning
+  {field} AlreadyRunning (exit 2)
   {field} Io(io::Error)
 }
 
@@ -27,11 +27,12 @@ class Hub <<struct>> {
   -root: CancellationToken
   +{static} spawn(runtime: Runtime, events: mpsc::Receiver<Event>, stop: CancellationToken, root: CancellationToken) -> (mpsc::UnboundedSender<HubCommand>, JoinHandle<()>)
   -async run(self)
+  -{static} async close_session(runtime: Runtime, id: SessionId) -> SessionId
 }
 
 class Peer <<struct>> {
   +outbound: mpsc::Sender<String>
-  +cancel: CancellationToken
+  +kill: CancellationToken
 }
 
 enum Subscribers {
@@ -52,7 +53,7 @@ class Connection <<struct>> {
   -hub: mpsc::UnboundedSender<HubCommand>
   -outbound: mpsc::Sender<String>
   -opened: HashSet<SessionId>
-  +{static} spawn(id: ConnectionId, stream: UnixStream, runtime: Runtime, hub: mpsc::UnboundedSender<HubCommand>, cancel: CancellationToken)
+  +{static} spawn(id: ConnectionId, stream: UnixStream, runtime: Runtime, hub: mpsc::UnboundedSender<HubCommand>, kill: CancellationToken, root: CancellationToken) -> JoinHandle<()>
   -async handle(&mut self, line: &str) -> Response
   -async call(&mut self, request: ClientRequest) -> Result<serde_json::Value, RpcError>
 }

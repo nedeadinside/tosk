@@ -8,11 +8,12 @@ title toskd: open, events, close
 participant "connection A" as A
 participant "connection B" as B
 participant hub
+participant "close task" as task
 participant "tosk-core" as core
 
 == open ==
 B -> hub ++ : Subscribe(B, session)
-break session is Closing
+break session is Closing, or B is unknown
   hub --> B : false
   B -> B : respond Busy
 end
@@ -35,8 +36,11 @@ loop each subscriber
   hub ->> B : try_send(line)
 end
 alt queue of B is full
-  hub -> B : cancel B
-  hub -> hub : drop B everywhere,\nlike Unregister(B)
+  hub -> hub : remove B from every session,\ndrop B's queue sender
+  hub -> B : cancel kill token
+  B -> B : writer stops at once,\nreader stops after current request
+  B ->> hub : Unregister(B)
+  hub -> hub : remove B from every session again
 end
 
 == close ==
@@ -47,8 +51,11 @@ alt subscribers left
   hub -> hub : keep Open
 else no subscribers
   hub -> hub : state = Closing
-  hub ->> core : close(session) in spawned task
-  core -->> hub : task finished
+  hub ->> task ** : spawn
+  loop while Busy, every 100 ms
+    task -> core : close(session)
+  end
+  task -->> hub : finished (Ok / NotActive / ShuttingDown)
   hub -> hub : remove session
 end
 @enduml
