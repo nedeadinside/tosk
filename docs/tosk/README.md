@@ -18,15 +18,16 @@ The interaction ideas (block feed with folding tool calls, `@` file picker, `/` 
 | `feed` | Builds blocks from history, notices and preview; turns a block into styled text |
 | `markdown` | Assistant text to styled text: `pulldown-cmark` for parsing, `syntect` for code blocks |
 | `files` | File list of a workspace for the `@` picker (`ignore`), fuzzy matching (`frizbee`) |
-| `keys` | Maps a key or mouse event to an `Action` for the current focus |
+| `keys` | Maps a key or mouse event to an `Action` for the current focus and popup |
+| `popup` | State of the popups (`@` files, session picker, rewind picker), the command list and the helpers they use |
 | `ui` | Draws `App` into a ratatui `Frame` |
 
 ## Main loop
 
 - Everything goes through one `mpsc` channel of `AppEvent`: terminal input (crossterm `EventStream`), server messages from the reader task, connection changes, finished file listings and a 100 ms tick.
 - The loop takes an event, calls `App::update`, runs the returned effects and redraws if `App` says something changed. The tick redraws only while a spinner or a flash message is on screen.
-- `App::update` does no IO. Effects are data: `Request(ClientRequest)`, `Copy(String)`, `ListFiles(PathBuf)`, `Reconnect`, `Quit`. The loop runs them: writes the request line, writes an OSC 52 sequence, spawns `ignore` in `spawn_blocking`, spawns `daemon::connect`, leaves the loop.
-- `App` picks request ids itself and keeps `pending: HashMap<u64, Pending>` saying what each request was for (`Create {tab}`, `Open {tab}`, `Send {tab}`, `History {tab, upto}`, `Rewind {tab, mode}`, `List`, `Cancel`, `Close`). A response is matched by id and handed to the right tab. Responses for a tab that is already closed are dropped.
+- `App::update` does no IO. Effects are data: `Request(Request)` (built with `ClientRequest::into_request`), `Copy(String)`, `ListFiles(PathBuf)`, `Reconnect`, `Quit`. The loop runs them: writes the request line, writes an OSC 52 sequence, spawns `ignore` in `spawn_blocking`, spawns `daemon::connect`, leaves the loop.
+- `App` picks request ids itself and keeps `pending: HashMap<u64, Pending>` saying what each request was for (`Create {tab, text}`, `Open {tab, upto}`, `Send {tab, text, turns}`, `History {tab, upto}`, `Rewind {tab, mode}`, `List`, `Cancel`, `Close`). A response is matched by id and handed to the right tab. Responses for a tab that is already closed are dropped.
 - `toskd` answers the requests of one connection in order, so the latest `session/history` response is always the newest data.
 - Tabs have a local `TabId`, because a new tab has no session id yet. Events are routed by `session_id`. Events of sessions without a tab are ignored.
 
@@ -74,7 +75,7 @@ From top to bottom:
 | input | 1-8 | text area of the current tab, grows with its lines, then scrolls |
 | hints | 1 | keys for the current focus |
 
-Popups (`@` files, `/` commands, session picker, rewind, confirm, help) are drawn over the feed, right above the input or centered.
+Popups (`@` files, `/` commands, session picker, rewind, confirm, help) are drawn inside the feed area, right above the input or centered, so the status row stays visible.
 
 ## Tabs
 
@@ -92,13 +93,13 @@ Popups (`@` files, `/` commands, session picker, rewind, confirm, help) are draw
 - Start: `tosk` takes no arguments. It opens one `Draft` tab whose workspace is the canonical current directory.
 - A `Draft` tab turns into a session only when the first message is sent: `session/create`, then `session/send`. Opening and closing `tosk` without typing leaves no empty sessions in the database.
 - Alt+T opens a new `Draft` tab in the launch directory.
-- Tab title: the first line of the first user message in the tab's history or preview, trimmed and cut to 100 characters (the same rule as `title` in `session/list`), or `new session`. It is cut to 24 columns. If the workspace is not the launch directory, ` · <workspace dir name>` follows.
+- Tab title: the first line of the first user message in the tab's history or preview, trimmed and cut to 100 characters (the same rule as `title` in `session/list`), or, until history loads, the session's `title` from the picker (`SessionInfo.title`), or `new session`. It is cut to 24 columns. If the workspace is not the launch directory, ` · <workspace dir name>` follows.
 - After a failed turn the icon is `✗` until the next message is sent.
 - If the tabs don't fit, the row scrolls so the current tab is visible, with `‹` / `›` at the cut sides.
 - A turn that ends in a tab other than the current one sets `●` on it. Switching to the tab clears it.
 - `Running` is set when any event of the session arrives other than `turn_*`, or when `session/send` succeeds. Any `turn_*` sets `Idle`.
 - A turn can end before the `session/send` response arrives (responses and events are not ordered). The tab counts `turn_*` events, and `Pending::Send` keeps the count at send time. If the count changed by the time the response comes, the response does not set `Running`. A tab opened in the middle of a turn started by another client shows `Idle` until the next event of that turn.
-- Closing a tab (Alt+W or `/close`): a `Draft` tab is just removed; otherwise `session/close`. If its turn is running, `tosk` asks first (`turn is running and stops unless another client has this session open. close? y/n`), because closing the last subscription closes the session in `tosk-core` and cancels its turn.
+- Closing a tab (Alt+W or `/close`): a tab without a session or a `Disconnected` tab is just removed; otherwise `session/close`. If its turn is running, `tosk` asks first (`turn is running and stops unless another client has this session open. close? y/n`), because closing the last subscription closes the session in `tosk-core` and cancels its turn.
 - Closing the last tab opens a new `Draft` tab. There is always at least one tab.
 - The same session never has two tabs. Opening it from the picker switches to its tab.
 
@@ -135,7 +136,7 @@ Blocks in order: history blocks with anchored notices in between, then preview b
 - The user message right after a `Compaction` message is the repeated question and is not drawn.
 - Preview `chunk`s are appended to the last preview assistant block. A chunk that comes after a tool block starts a new assistant block.
 - An assistant message with empty text draws only its tool blocks.
-- Markdown is parsed again on every chunk. Rendered text of each block is cached by block key, width and fold state, so only the growing block is redone.
+- Markdown is parsed again on every chunk. Rendered text of each block is cached by a fingerprint of the block's content, width and fold state, so only the growing block is redone.
 - Block height comes from `Paragraph::line_count` (ratatui feature `unstable-rendered-line-info`) and is cached the same way.
 
 Scrolling:
@@ -192,9 +193,9 @@ Right side: `↓ new output` when the feed is not following, otherwise `ctx 34.2
 ### `@` files
 
 - Typing `@` at the start of the input or after a space opens the file popup. The text between `@` and the cursor is the query.
-- Files and directories of the tab's workspace are listed with `ignore::WalkBuilder` (respects `.gitignore`, skips hidden files), at most 50 000 entries, paths relative to the workspace, directories with a trailing `/`. The list is rebuilt each time the popup opens. While it builds, the previous list of that workspace is used, or `indexing…` is shown.
+- Files and directories of the tab's workspace are listed with `ignore::WalkBuilder` (respects `.gitignore`, skips hidden files), at most 50 000 entries, paths relative to the workspace, directories with a trailing `/`. The list is rebuilt each time the popup opens. While it builds, the previous list of that workspace is used, or `indexing…` is shown. With no matches the popup shows `no matches`.
 - Matching is `frizbee` with default config (no typos). The best 10 matches are shown, matched characters in bold.
-- Up/Down choose, Enter or Tab replace `@query` with `@path ` (a space follows). Esc closes the popup and keeps the text. A space or deleting the `@` closes it too.
+- Up/Down choose, Enter or Tab replace `@query` with `@path ` (a space follows). With no matches Enter closes the popup and sends the message, Tab does nothing. Esc closes the popup and keeps the text. A space or deleting the `@` closes it too.
 - The path is sent as text. The model reads the file itself if it needs to.
 
 ### `/` commands
@@ -229,7 +230,8 @@ Typing `/` as the first character of the input opens the command popup, filtered
 - Order inside a group: as `session/list` returns them, newest activity first.
 - Row: `•` if the session has a tab, the title (or `(no messages)`), the time of `updated_at`: `just now`, `N min ago`, `N h ago`, `yesterday`, then the date.
 - Typing filters by title with `frizbee`, matched characters in bold, best matches first. Backspace on an empty query does nothing.
-- Up/Down choose, Enter opens: switches to the session's tab if it has one, otherwise opens a new tab in `Opening` and sends `session/open`. Esc closes the picker.
+- Up/Down choose, Enter opens: switches to the session's tab if it has one, otherwise opens a new tab in `Opening` and sends `session/open`. While disconnected the new tab is `Disconnected` and opens on reconnect. Esc closes the picker.
+- `/sessions` and Alt+R while disconnected flash `not connected` and open nothing.
 - `session/open` errors: `NotFound` and `InvalidWorkspace` close the tab and flash the error. `Busy` (the session is loading or closing) is retried every 200 ms, at most 25 times, then handled like the other errors.
 
 ## Rewind
@@ -265,11 +267,11 @@ The popup:
 - Oldest at the top, newest at the bottom. The newest is chosen when the popup opens. At most 10 rows are visible, and the list scrolls to keep the chosen row in view.
 - Under the list is the mode row: `conversation and files`, `conversation`, `files` (`all`, `conversation`, `files` in the protocol). The chosen mode has `›` and is bold. ←/→ or Tab switch it. Each time the popup opens, the mode is `conversation and files`.
 - Up/Down choose a message. Enter closes the popup and sends `session/rewind` with the message's index in `history` and the mode. Esc closes the popup.
-- The popup is drawn right above the input.
+- The popup is drawn inside the feed area, right above the input.
 
 When the response arrives:
 
-- In `all` and `conversation` mode the input text is replaced with `text`, the cursor goes to its end, and Up/Down input history starts over. In `files` mode the input is not touched.
+- In `all` and `conversation` mode the input text is replaced with `text`, the cursor goes to its end, and Up/Down input history starts over. In `files` mode the input is not touched. Focus goes to the input.
 - A dim notice is added: `rewound · restored N files` (`1 file` for one) and one path per line under it, relative to the workspace when the file is inside it. With no files it is just `rewound`. The notice is a preview item, and the tab also sends `session/history` with `upto`, so the notice gets anchored even if the reload from the `rewound` event came first. Only the client that asked shows the notice.
 - Every client of the session reloads history on the `rewound` event (see Feed).
 - An error is flashed in red with its message. `Busy` is not retried. After `NotOpen` the next send reopens the session as described in Feed.
@@ -317,13 +319,15 @@ Popups:
 
 | Key | Action |
 |---|---|
-| ↑ / ↓ | choose |
+| ↑ / ↓ | choose; in the help popup, scroll |
 | Enter (and Tab in `@`) | pick |
 | ← / →, Tab | rewind popup: switch mode |
 | Esc | close |
 | y / n | confirm popup only |
 
 - Esc checks in order: popup open → close it; feed focus → back to input; turn running → cancel; `Idle` tab with a session → first press flashes `esc again to rewind`, a second press within 2 seconds opens the rewind popup. One Esc never does two of these. Only an Esc that reached the last step counts as the first press, so the Esc that cancelled a turn or closed a popup does not.
+- Ctrl+C works while a popup is open, with the same effect as without one.
+- Switching tabs forgets the first Esc press.
 - Some terminals take Alt+1…9 or Alt+arrows for their own tabs. Alt+R and the picker always work as a fallback.
 
 ## Connection
@@ -333,16 +337,16 @@ Popups:
 - `main` connects before it touches the terminal. If `daemon::connect` fails, `tosk` prints the error (with the end of `toskd.log` when the daemon exited) to `stderr` and exits with code 1.
 - When the reader hits EOF or a read error, it sends `Disconnected`. `App` then:
   - marks every `Idle`, `Running` and `Opening` tab `Disconnected` and not running, keeps history, preview and input;
-  - turns a `Creating` tab back into `Draft` and puts its text back into the input if the input is empty. If `session/create` had reached `toskd` and only the response was lost, an empty session stays in the database. That is rare and accepted;
+  - turns a `Creating` tab without a session id back into `Draft` and puts its text back into the input if the input is empty. If `session/create` had reached `toskd` and only the response was lost, an empty session stays in the database. That is rare and accepted. A `Creating` tab that already has a session id (create answered, send pending) becomes `Disconnected` and reopens like the others;
   - drops all `pending`; a pending `session/send` flashes `connection lost` and puts the text back into the input if it is empty;
   - returns `Reconnect`.
 - `Reconnect` runs `daemon::connect` in a task, which starts `toskd` again if needed. On failure it waits 1 second and tries again, without a limit. The status row shows `reconnecting…`.
-- On success the loop swaps in the new reader and writer, and `App` sends `session/open` for every `Disconnected` tab, then reloads history as after any open. The `Busy` retry from the picker applies here too, because the old connection's sessions may still be closing in `toskd`.
+- On success the loop swaps in the new reader and writer, and `App` sends `session/open` for every `Disconnected` tab, then reloads history as after any open. Preview items from before the disconnect are dropped by that reload (`upto` is the tab's next preview number when `session/open` was sent). The `Busy` retry from the picker applies here too, because the old connection's sessions may still be closing in `toskd`.
 
 ## Quit
 
 - Ctrl+C twice or `/quit`.
-- If any tab is `Running`, a confirm popup comes first: `2 turns are running and stop unless another client has them open. quit? y/n`.
+- If any tab is `Running`, a confirm popup comes first: `2 turns are running and stop unless another client has them open. quit? y/n` (with one turn: `1 turn is running and stops unless another client has it open. quit? y/n`).
 - On quit `tosk` restores the terminal (pops keyboard flags, disables mouse capture and bracketed paste, leaves the alternate screen) and closes the socket. `toskd` treats that as `session/close` for every open session and goes idle when no client is left.
 - Open tabs are not restored on the next start. Past sessions are in the picker.
 

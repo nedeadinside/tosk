@@ -6,23 +6,30 @@ title tosk: tab states
 
 [*] --> Draft : start, Alt+T
 [*] --> Opening : picker Enter\n/ session/open
+[*] --> Disconnected : picker Enter\nwhile disconnected
 Draft --> Creating : Enter\n/ session/create
 Creating --> Running : create ok\n/ session/send ok,\nno turn_* meanwhile
 Creating --> Draft : create error\n/ flash, text back
 Creating --> Idle : send error\n/ flash, text back
+Creating --> Idle : turn_* before\nthe send response
+Creating --> Running : any session event
 Idle --> Opening : send NotOpen\n/ session/open, resend once
 Opening --> Disconnected : connection lost
 Opening --> Opening : Busy\n/ retry in 200 ms
-Opening --> Idle : open ok\n/ session/history
+Opening --> Idle : history response
 Opening --> [*] : NotFound, InvalidWorkspace,\nBusy 25 times / flash
 Idle --> Running : send ok,\nany session event
 Running --> Idle : turn_*\n/ session/history upto
 Idle --> Idle : rewound\n/ session/history upto
 Idle --> Disconnected : connection lost
 Running --> Disconnected : connection lost
-Creating --> Draft : connection lost
+Creating --> Draft : connection lost,\nno session yet
+Creating --> Disconnected : connection lost,\nsession created
 Disconnected --> Opening : reconnected\n/ session/open
 Idle --> [*] : Alt+W\n/ session/close
 Running --> [*] : Alt+W, confirmed\n/ session/close
 Draft --> [*] : Alt+W
+Opening --> [*] : Alt+W\n/ session/close
+Creating --> [*] : Alt+W\n/ session/close if created
+Disconnected --> [*] : Alt+W
 @enduml

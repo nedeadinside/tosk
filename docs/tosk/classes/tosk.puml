@@ -17,9 +17,28 @@ class App <<struct>> {
   -last_ctrl_c: Option<Instant>
   -last_esc: Option<Instant>
   -files: HashMap<PathBuf, Vec<String>>
+  ~feed_rows: u16
+  -changed: bool
+  ~ui: UiState
   +new(launch_dir: PathBuf) -> App
   +update(&mut self, event: AppEvent, now: Instant) -> Vec<Effect>
   +dirty(&self) -> bool
+  +needs_tick(&self, now: Instant) -> bool
+  +tabs(&self) -> &[Tab]
+  +current(&self) -> usize
+  +focus(&self) -> Focus
+  +popup(&self) -> Option<&Popup>
+  +flash(&self, now: Instant) -> Option<&Flash>
+  +connected(&self) -> bool
+  +launch_dir(&self) -> &Path
+  ~popup_mut(&mut self) -> Option<&mut Popup>
+  ~tab(&mut self) -> &mut Tab
+}
+
+class Flash <<struct>> {
+  +text: String
+  +error: bool
+  +until: Instant
 }
 
 class Tab <<struct>> {
@@ -42,7 +61,33 @@ class Tab <<struct>> {
   +cursor: Option<usize>
   +folds: HashMap<BlockKey, bool>
   +open_retries: u32
+  +retry_at: Option<Instant>
+  +turns_ended: u64
+  +pending_text: Option<String>
+  +new(id: TabId, workspace: PathBuf, state: TabState) -> Tab
+  +title(&self) -> String
+  +label(&self, launch_dir: &Path) -> String
   +blocks(&self) -> Vec<Block>
+  +folded(&self, block: &Block) -> bool
+  +text(&self) -> String
+  +set_text(&mut self, text: &str)
+  +push(&mut self, kind: PreviewKind)
+  +drop_sent(&mut self, text: &str)
+  +unsend(&mut self, text: &str)
+  +disconnect(&mut self)
+  +event(&mut self, kind: EventKind, now: Instant, current: bool) -> bool
+  +reload(&mut self, history: Vec<Message>, upto: u64)
+  +rewound(&mut self, result: RewindResult, mode: RewindMode)
+  +history_prev(&mut self) -> bool
+  +history_next(&mut self) -> bool
+  +cursor_line(&mut self, up: bool)
+  +cursor_block(&self) -> Option<Block>
+  +move_cursor(&mut self, index: usize)
+  +toggle_fold(&mut self)
+  +toggle_fold_at(&mut self, index: usize)
+  +scroll_up(&mut self, lines: usize)
+  +scroll_down(&mut self, lines: usize)
+  +spinning(&self) -> bool
 }
 
 enum TabState {
@@ -82,7 +127,7 @@ enum Block {
   User { text: String, index: Option<usize> }
   {field} Assistant(String)
   Tool { call: ToolCall, result: Option<ToolResult> }
-  {field} Compaction(String)
+  Compaction { index: usize, summary: String }
   {field} Notice(Notice)
 }
 
@@ -93,8 +138,8 @@ enum BlockKey {
 
 enum Pending {
   Create { tab: TabId, text: String }
-  Open { tab: TabId }
-  Send { tab: TabId, text: String }
+  Open { tab: TabId, upto: u64 }
+  Send { tab: TabId, text: String, turns: u64 }
   History { tab: TabId, upto: u64 }
   Rewind { tab: TabId, mode: RewindMode }
   List
@@ -110,7 +155,7 @@ enum AppEvent {
   {field} Server(ServerMessage)
   Disconnected
   Connected
-  {field} ConnectFailed(String)
+  ConnectFailed
   Files { workspace: PathBuf, paths: Vec<String> }
   Tick
 }
@@ -129,12 +174,33 @@ enum Focus {
 }
 
 enum Popup {
-  Files { matches: Vec<MatchIndices> }
+  {field} Files(FilesPopup)
   Commands { selected: usize }
   {field} Sessions(Picker)
   {field} Rewind(RewindPicker)
   {field} Confirm(Confirm)
-  Help
+  Help { top: usize }
+}
+
+class Confirm <<struct>> {
+  +text: String
+  +on_yes: ConfirmAction
+}
+
+enum ConfirmAction {
+  {field} CloseTab(TabId)
+  Quit
+}
+
+class FilesPopup <<struct>> {
+  +start: usize
+  +matches: Vec<Match>
+  +selected: usize
+  +indexing: bool
+  +new(start: usize, paths: Option<&[String]>) -> FilesPopup
+  +filter(&mut self, query: &str, paths: &[String])
+  +query(&self, line: &str, col: usize) -> Option<String>
+  +chosen(&self) -> Option<&str>
 }
 
 class Picker <<struct>> {
@@ -142,12 +208,48 @@ class Picker <<struct>> {
   +all: bool
   +query: String
   +selected: usize
+  +rows(&self, launch_dir: &Path, open: &[SessionId], now_unix: i64) -> Vec<PickerRow>
+  +chosen(&self, launch_dir: &Path) -> Option<&SessionInfo>
+  +step(&mut self, down: bool, launch_dir: &Path)
+  +toggle(&mut self)
+  +type_key(&mut self, key: KeyEvent)
+}
+
+enum PickerRow {
+  {field} Group(String)
+  Session { id: SessionId, marker: bool, title: String, when: String, indices: Vec<usize> }
 }
 
 class RewindPicker <<struct>> {
   {field} +items: Vec<(usize, String)> (index in history, first line)
   +selected: usize
+  +top: usize
   +mode: RewindMode
+  +new(history: &[Message], chosen: Option<usize>) -> Option<RewindPicker>
+  +step(&mut self, down: bool)
+  +switch(&mut self, forward: bool)
+  +chosen(&self) -> Option<usize>
+}
+
+class popup <<module>> {
+  +{static} REWIND_ROWS: usize
+  +{static} COMMANDS: [(&str, Action); 6]
+  +{static} mode_label(mode: RewindMode) -> &'static str
+  +{static} at_sign(line: &str, col: usize) -> Option<usize>
+  +{static} commands(text: &str) -> Vec<(&'static str, Action)>
+  +{static} is_command(text: &str) -> bool
+  +{static} command(text: &str) -> Result<Action, String>
+  +{static} step(selected: usize, len: usize, down: bool) -> usize
+  +{static} relative_time(updated_at: i64, now_unix: i64) -> String
+}
+
+enum PopupKind {
+  Files
+  Commands
+  Sessions
+  Rewind
+  Confirm
+  Help
 }
 
 enum Action {
@@ -160,51 +262,102 @@ enum Action {
   NextTab
   {field} GoTab(usize)
   Sessions
-  Rewind
   Help
+  Quit
   CtrlC
   PageUp
   PageDown
+  {field} ScrollUp(u16)
+  {field} ScrollDown(u16)
   FocusFeed
   FocusInput
-  ...
+  HistoryPrev
+  HistoryNext
+  CursorUp
+  CursorDown
+  First
+  Last
+  Fold
+  Copy
+  Rewind
+  PopupUp
+  PopupDown
+  PopupPick
+  PopupTab
+  PopupLeft
+  PopupRight
+  Yes
+  No
+  Click { column: u16, row: u16 }
   {field} Text(KeyEvent)
+  {field} TypeInto(KeyEvent)
+  None
 }
 
 class keys <<module>> {
-  +{static} action(event: &Event, focus: Focus, popup: bool) -> Action
+  +{static} action(event: &Event, focus: Focus, popup: Option<PopupKind>) -> Action
 }
 
 class feed <<module>> {
+  +{static} MAX_BODY_LINES: usize
   +{static} blocks(history: &[Message], notices: &[Anchored], preview: &[PreviewItem]) -> Vec<Block>
-  +{static} render(block: &Block, folded: bool, width: u16) -> Text<'static>
+  +{static} key(block: &Block) -> Option<BlockKey>
+  +{static} default_folded(block: &Block) -> bool
+  +{static} cut(text: &str, cols: usize) -> String
+  +{static} header_text(call: &ToolCall) -> String
+  +{static} render(block: &Block, folded: bool, width: u16, workspace: &Path, spinner: char) -> Text<'static>
+  +{static} copy_text(block: &Block) -> String
 }
 
 class markdown <<module>> {
+  +{static} assets() -> &'static (SyntaxSet, Theme)
+  +{static} highlight(code: &str, lang: &str) -> Vec<Line<'static>>
   +{static} render(text: &str, width: u16) -> Text<'static>
 }
 
+class Match <<struct>> {
+  +path: String
+  +indices: Vec<usize>
+}
+
 class files <<module>> {
+  +{static} MAX_FILES: usize
   +{static} list(workspace: &Path) -> Vec<String>
-  +{static} best(query: &str, paths: &[String], limit: usize) -> Vec<MatchIndices>
+  +{static} best(query: &str, paths: &[String], limit: usize) -> Vec<Match>
+  +{static} rank(query: &str, texts: &[String]) -> Vec<(usize, Vec<usize>)>
 }
 
 class daemon <<module>> {
   +async {static} connect(home: &Path) -> io::Result<UnixStream>
+  +async {static} connect_with(home: &Path, toskd: &Path, timeout: Duration) -> io::Result<UnixStream>
 }
 
 class client <<module>> {
-  +{static} spawn(stream: UnixStream, events: Sender<AppEvent>) -> Sender<String>
+  +{static} spawn(stream: UnixStream, events: Sender<AppEvent>) -> UnboundedSender<String>
+}
+
+class UiState <<struct>> {
+  -epoch: Option<Instant>
+  -frame: u64
+  -cache: HashMap<CacheKey, Rendered>
+  -headers: Vec<(u16, usize)>
+  -width: u16
+  -seen: HashMap<TabId, Seen>
+  +width(&self) -> u16
 }
 
 class ui <<module>> {
-  +{static} draw(app: &mut App, frame: &mut Frame)
+  +{static} draw(app: &mut App, frame: &mut Frame, now: Instant)
+  +{static} hit_tab(app: &App, width: u16, column: u16) -> Option<usize>
+  +{static} hit_block(app: &App, row: u16) -> Option<usize>
 }
 
 App *-- Tab
 App *-- Pending
 App *-- Focus
 App *-- Popup
+App *-- Flash
+App *-- UiState
 App ..> AppEvent
 App ..> Effect
 Tab *-- TabState
@@ -214,15 +367,25 @@ Tab *-- BlockKey
 PreviewItem *-- PreviewKind
 PreviewKind *-- Notice
 Anchored *-- Notice
+Popup *-- FilesPopup
 Popup *-- Picker
 Popup *-- RewindPicker
+Popup *-- Confirm
+Confirm *-- ConfirmAction
+FilesPopup *-- Match
+Picker ..> PickerRow
 Block *-- Notice
 Tab ..> feed
 feed ..> Block
 feed ..> markdown
 App ..> files
 App ..> keys
+App ..> popup
+App ..> ui
 keys ..> Action
+keys ..> PopupKind
+files ..> Match
 ui ..> App
+ui ..> UiState
 client ..> AppEvent
 @enduml

@@ -19,6 +19,7 @@ component tosk {
   component markdown
   component files
   component keys
+  component popup
   component ui
 }
 
@@ -42,9 +43,12 @@ main ..> app : update(AppEvent) -> Effects
 main ..> ui : draw(App)
 app *-- tab
 app ..> files : list, match
+app ..> popup : files, sessions, rewind
+app ..> ui : hit_tab, hit_block
 tab ..> feed : blocks
 feed ..> markdown
 ui ..> feed : block text
+ui ..> popup : draw popups
 client ..> proto
 app ..> proto
 @enduml
