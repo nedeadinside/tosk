@@ -32,6 +32,7 @@ pub enum Pending {
     },
     Open {
         tab: TabId,
+        upto: u64,
     },
     Send {
         tab: TabId,
@@ -328,6 +329,7 @@ impl App {
             Action::PopupDown => self.popup_step(true),
             Action::Rewind => return self.rewind(now),
             Action::PopupTab | Action::PopupRight | Action::PopupLeft => match &mut self.popup {
+                Some(Popup::Files(files)) if files.chosen().is_some() => return self.pick(now),
                 Some(Popup::Sessions(picker)) if action == Action::PopupTab => picker.toggle(),
                 Some(Popup::Rewind(picker)) => picker.switch(action != Action::PopupLeft),
                 _ => {}
@@ -753,6 +755,7 @@ impl App {
         if index < self.current {
             self.current -= 1;
         } else if index == self.current {
+            self.popup = None;
             self.switch(self.current.min(self.tabs.len() - 1));
         }
         tab
@@ -827,7 +830,7 @@ impl App {
         };
         match pending {
             Pending::Create { tab, text } => self.created(tab, text, result, now),
-            Pending::Open { tab } => self.opened(tab, result, now),
+            Pending::Open { tab, upto } => self.opened(tab, upto, result, now),
             Pending::Send { tab, text, turns } => self.sent(tab, text, turns, result, now),
             Pending::History { tab, upto } => self.reloaded(tab, upto, result, now),
             Pending::Cancel => {
@@ -891,10 +894,17 @@ impl App {
     /// Handles the `session/open` response.
     ///
     /// - `id`: tab id.
+    /// - `upto`: first preview number to keep.
     /// - `result`: response result.
     /// - `now`: current time.
     /// - returns: effects to run.
-    fn opened(&mut self, id: TabId, result: Result<Value, RpcError>, now: Instant) -> Vec<Effect> {
+    fn opened(
+        &mut self,
+        id: TabId,
+        upto: u64,
+        result: Result<Value, RpcError>,
+        now: Instant,
+    ) -> Vec<Effect> {
         let Some(i) = self.index(id) else {
             return Vec::new();
         };
@@ -904,7 +914,7 @@ impl App {
                 tab.open_retries = 0;
                 vec![self.request(
                     ClientRequest::History(SessionParams { session_id }),
-                    Pending::History { tab: id, upto: 0 },
+                    Pending::History { tab: id, upto },
                 )]
             }
             (Ok(_), None) => Vec::new(),
@@ -1075,10 +1085,10 @@ impl App {
             return Vec::new();
         };
         tab.state = TabState::Opening;
-        let id = tab.id;
+        let (id, upto) = (tab.id, tab.next_seq);
         vec![self.request(
             ClientRequest::Open(SessionParams { session_id }),
-            Pending::Open { tab: id },
+            Pending::Open { tab: id, upto },
         )]
     }
 
@@ -1229,8 +1239,7 @@ impl App {
         match self.popup.take() {
             Some(Popup::Files(files)) => {
                 let Some(path) = files.chosen() else {
-                    self.popup = Some(Popup::Files(files));
-                    return Vec::new();
+                    return self.enter(now);
                 };
                 let path = format!("@{path} ");
                 let input = &mut self.tabs[self.current].input;
@@ -2112,6 +2121,38 @@ mod tests {
         assert_eq!(requests(&fx), vec![(3, history_of(sid(1)))]);
         app.update(ok(3, json!([])), now);
         assert_eq!(tab(&app).state, TabState::Idle);
+    }
+
+    #[test]
+    fn reopen_after_reconnect_drops_old_preview() {
+        let mut app = app();
+        let now = Instant::now();
+        idle(&mut app, sid(1));
+        app.tabs[0].push(PreviewKind::User("old".into()));
+        app.update(AppEvent::Disconnected, now);
+        app.update(AppEvent::Connected, now);
+        let fx = app.update(ok(1, Value::Null), now);
+        assert_eq!(requests(&fx), vec![(2, history_of(sid(1)))]);
+        app.update(ok(2, json!([])), now);
+        assert!(tab(&app).preview.is_empty());
+        assert_eq!(tab(&app).state, TabState::Idle);
+    }
+
+    #[test]
+    fn open_error_closes_popup() {
+        let mut app = app();
+        let now = Instant::now();
+        let mut opening = Tab::new(50, PathBuf::from("/w"), TabState::Opening);
+        opening.session = Some(sid(2));
+        app.tabs.push(opening);
+        app.switch(1);
+        app.pending.insert(7, Pending::Open { tab: 50, upto: 0 });
+        app.popup = Some(Popup::Help { top: 0 });
+        app.focus = Focus::Feed;
+        app.update(err(7, ErrorCode::NotFound, "no such session"), now);
+        assert_eq!(app.tabs.len(), 1);
+        assert!(app.popup().is_none());
+        assert_eq!(app.focus(), Focus::Input);
     }
 
     #[test]

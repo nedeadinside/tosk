@@ -138,7 +138,7 @@ enum BlockKey {
 
 enum Pending {
   Create { tab: TabId, text: String }
-  Open { tab: TabId }
+  Open { tab: TabId, upto: u64 }
   Send { tab: TabId, text: String, turns: u64 }
   History { tab: TabId, upto: u64 }
   Rewind { tab: TabId, mode: RewindMode }

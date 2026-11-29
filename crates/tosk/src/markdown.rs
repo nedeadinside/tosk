@@ -142,6 +142,7 @@ pub fn render(text: &str, width: u16) -> Text<'static> {
                         lines.push(Line::default());
                     }
                 }
+                TagEnd::HtmlBlock => lines.push(Line::default()),
                 TagEnd::CodeBlock => {
                     if let Some((lang, body)) = code.take() {
                         lines.extend(highlight(&body, &lang));
@@ -163,6 +164,13 @@ pub fn render(text: &str, width: u16) -> Text<'static> {
                 t.to_string(),
                 style.fg(Color::Yellow).add_modifier(Modifier::BOLD),
             )),
+            Event::InlineHtml(t) => spans.push(Span::styled(t.to_string(), style)),
+            Event::Html(t) => {
+                flush(&mut lines, &mut spans);
+                for part in t.split('\n').filter(|p| !p.is_empty()) {
+                    lines.push(Line::raw(part.to_string()));
+                }
+            }
             Event::SoftBreak | Event::HardBreak => flush(&mut lines, &mut spans),
             Event::Rule => {
                 flush(&mut lines, &mut spans);
@@ -261,6 +269,29 @@ mod tests {
     fn streaming_unclosed_fence() {
         let text = render("```rust\nfn a(", 80);
         assert!(text.lines.iter().any(|l| line_text(l).contains("fn a(")));
+    }
+
+    #[test]
+    fn inline_html_kept() {
+        let text = render("returns Vec<String> here", 80);
+        assert!(
+            text.lines
+                .iter()
+                .any(|l| line_text(l).contains("Vec<String>"))
+        );
+    }
+
+    #[test]
+    fn html_block_kept() {
+        let text = render(
+            "<details>\n<summary>more</summary>\n</details>\n\nafter",
+            80,
+        );
+        let lines: Vec<String> = text.lines.iter().map(line_text).collect();
+        assert!(lines.iter().any(|t| t == "<details>"));
+        assert!(lines.iter().any(|t| t == "<summary>more</summary>"));
+        assert!(lines.iter().any(|t| t == "</details>"));
+        assert!(lines.iter().any(|t| t == "after"));
     }
 
     #[test]

@@ -212,8 +212,7 @@ fn popup_action(key: KeyEvent, kind: PopupKind) -> Action {
                 KeyCode::Down => Action::PopupDown,
                 KeyCode::Enter => Action::PopupPick,
                 KeyCode::Tab => match kind {
-                    PopupKind::Files => Action::PopupPick,
-                    PopupKind::Sessions | PopupKind::Rewind => Action::PopupTab,
+                    PopupKind::Files | PopupKind::Sessions | PopupKind::Rewind => Action::PopupTab,
                     _ => Action::None,
                 },
                 KeyCode::Left if kind == PopupKind::Rewind => Action::PopupLeft,
@@ -365,7 +364,7 @@ mod tests {
         assert_eq!(popup(plain(KeyCode::Up), Files), Action::PopupUp);
         assert_eq!(popup(plain(KeyCode::Down), Files), Action::PopupDown);
         assert_eq!(popup(plain(KeyCode::Enter), Files), Action::PopupPick);
-        assert_eq!(popup(plain(KeyCode::Tab), Files), Action::PopupPick);
+        assert_eq!(popup(plain(KeyCode::Tab), Files), Action::PopupTab);
         assert_eq!(popup(plain(KeyCode::Left), Rewind), Action::PopupLeft);
         assert_eq!(popup(plain(KeyCode::Right), Rewind), Action::PopupRight);
         assert_eq!(popup(plain(KeyCode::Tab), Rewind), Action::PopupTab);

@@ -740,7 +740,7 @@ fn draw_popup(app: &App, frame: &mut Frame, area: Rect) -> Option<usize> {
 ///
 /// - `lines`: list rows.
 /// - `frame`: the frame.
-/// - `area`: area between the tab bar and the input.
+/// - `area`: feed area.
 fn draw_list(lines: Vec<Line>, frame: &mut Frame, area: Rect) {
     if lines.is_empty() {
         return;
@@ -754,10 +754,12 @@ fn draw_list(lines: Vec<Line>, frame: &mut Frame, area: Rect) {
 ///
 /// - `files`: the popup.
 /// - `frame`: the frame.
-/// - `area`: area between the tab bar and the input.
+/// - `area`: feed area.
 fn draw_files(files: &FilesPopup, frame: &mut Frame, area: Rect) {
     let lines: Vec<Line> = if files.matches.is_empty() && files.indexing {
         vec![Line::styled("indexing…", dim())]
+    } else if files.matches.is_empty() {
+        vec![Line::styled("no matches", dim())]
     } else {
         files
             .matches
@@ -791,7 +793,7 @@ fn home_short(path: &Path) -> String {
 /// - `app`: the app.
 /// - `picker`: the picker.
 /// - `frame`: the frame.
-/// - `area`: area between the tab bar and the input.
+/// - `area`: feed area.
 fn draw_picker(app: &App, picker: &Picker, frame: &mut Frame, area: Rect) {
     let open: Vec<_> = app.tabs().iter().filter_map(|t| t.session).collect();
     let now_unix = SystemTime::now()
@@ -860,7 +862,7 @@ fn draw_picker(app: &App, picker: &Picker, frame: &mut Frame, area: Rect) {
 ///
 /// - `picker`: the popup.
 /// - `frame`: the frame.
-/// - `area`: area between the tab bar and the input.
+/// - `area`: feed area.
 fn draw_rewind(picker: &RewindPicker, frame: &mut Frame, area: Rect) {
     let mut modes = Vec::new();
     for mode in [RewindMode::All, RewindMode::Conversation, RewindMode::Files] {
@@ -1310,6 +1312,25 @@ mod tests {
         assert!(has("add a compaction test", "5 min ago │"));
         assert!(has("why compaction drops the tail", "yesterday │"));
         assert!(has("└ enter open · esc close ", "┘"));
+    }
+
+    #[test]
+    fn file_popup_no_matches_drawn() {
+        let mut app = app();
+        let now = Instant::now();
+        typed(&mut app, "@zzz");
+        app.update(
+            AppEvent::Files {
+                workspace: "/w".into(),
+                paths: vec!["Cargo.toml".into()],
+            },
+            now,
+        );
+        let rows = lines(&mut app, now);
+        assert!(
+            rows.iter().any(|r| r.contains("│ no matches │")),
+            "{rows:#?}"
+        );
     }
 
     #[test]

@@ -107,6 +107,7 @@ fn install_panic_hook() {
     std::panic::set_hook(Box::new(move |info| {
         disable_input_modes();
         previous(info);
+        std::process::exit(101);
     }));
 }
 

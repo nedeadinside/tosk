@@ -26,8 +26,8 @@ The interaction ideas (block feed with folding tool calls, `@` file picker, `/` 
 
 - Everything goes through one `mpsc` channel of `AppEvent`: terminal input (crossterm `EventStream`), server messages from the reader task, connection changes, finished file listings and a 100 ms tick.
 - The loop takes an event, calls `App::update`, runs the returned effects and redraws if `App` says something changed. The tick redraws only while a spinner or a flash message is on screen.
-- `App::update` does no IO. Effects are data: `Request(ClientRequest)`, `Copy(String)`, `ListFiles(PathBuf)`, `Reconnect`, `Quit`. The loop runs them: writes the request line, writes an OSC 52 sequence, spawns `ignore` in `spawn_blocking`, spawns `daemon::connect`, leaves the loop.
-- `App` picks request ids itself and keeps `pending: HashMap<u64, Pending>` saying what each request was for (`Create {tab}`, `Open {tab}`, `Send {tab, text, turns}`, `History {tab, upto}`, `Rewind {tab, mode}`, `List`, `Cancel`, `Close`). A response is matched by id and handed to the right tab. Responses for a tab that is already closed are dropped.
+- `App::update` does no IO. Effects are data: `Request(Request)` (built with `ClientRequest::into_request`), `Copy(String)`, `ListFiles(PathBuf)`, `Reconnect`, `Quit`. The loop runs them: writes the request line, writes an OSC 52 sequence, spawns `ignore` in `spawn_blocking`, spawns `daemon::connect`, leaves the loop.
+- `App` picks request ids itself and keeps `pending: HashMap<u64, Pending>` saying what each request was for (`Create {tab, text}`, `Open {tab, upto}`, `Send {tab, text, turns}`, `History {tab, upto}`, `Rewind {tab, mode}`, `List`, `Cancel`, `Close`). A response is matched by id and handed to the right tab. Responses for a tab that is already closed are dropped.
 - `toskd` answers the requests of one connection in order, so the latest `session/history` response is always the newest data.
 - Tabs have a local `TabId`, because a new tab has no session id yet. Events are routed by `session_id`. Events of sessions without a tab are ignored.
 
@@ -93,13 +93,13 @@ Popups (`@` files, `/` commands, session picker, rewind, confirm, help) are draw
 - Start: `tosk` takes no arguments. It opens one `Draft` tab whose workspace is the canonical current directory.
 - A `Draft` tab turns into a session only when the first message is sent: `session/create`, then `session/send`. Opening and closing `tosk` without typing leaves no empty sessions in the database.
 - Alt+T opens a new `Draft` tab in the launch directory.
-- Tab title: the first line of the first user message in the tab's history or preview, trimmed and cut to 100 characters (the same rule as `title` in `session/list`), or `new session`. It is cut to 24 columns. If the workspace is not the launch directory, ` · <workspace dir name>` follows.
+- Tab title: the first line of the first user message in the tab's history or preview, trimmed and cut to 100 characters (the same rule as `title` in `session/list`), or, until history loads, the session's `title` from the picker (`SessionInfo.title`), or `new session`. It is cut to 24 columns. If the workspace is not the launch directory, ` · <workspace dir name>` follows.
 - After a failed turn the icon is `✗` until the next message is sent.
 - If the tabs don't fit, the row scrolls so the current tab is visible, with `‹` / `›` at the cut sides.
 - A turn that ends in a tab other than the current one sets `●` on it. Switching to the tab clears it.
 - `Running` is set when any event of the session arrives other than `turn_*`, or when `session/send` succeeds. Any `turn_*` sets `Idle`.
 - A turn can end before the `session/send` response arrives (responses and events are not ordered). The tab counts `turn_*` events, and `Pending::Send` keeps the count at send time. If the count changed by the time the response comes, the response does not set `Running`. A tab opened in the middle of a turn started by another client shows `Idle` until the next event of that turn.
-- Closing a tab (Alt+W or `/close`): a `Draft` tab is just removed; otherwise `session/close`. If its turn is running, `tosk` asks first (`turn is running and stops unless another client has this session open. close? y/n`), because closing the last subscription closes the session in `tosk-core` and cancels its turn.
+- Closing a tab (Alt+W or `/close`): a tab without a session or a `Disconnected` tab is just removed; otherwise `session/close`. If its turn is running, `tosk` asks first (`turn is running and stops unless another client has this session open. close? y/n`), because closing the last subscription closes the session in `tosk-core` and cancels its turn.
 - Closing the last tab opens a new `Draft` tab. There is always at least one tab.
 - The same session never has two tabs. Opening it from the picker switches to its tab.
 
@@ -136,7 +136,7 @@ Blocks in order: history blocks with anchored notices in between, then preview b
 - The user message right after a `Compaction` message is the repeated question and is not drawn.
 - Preview `chunk`s are appended to the last preview assistant block. A chunk that comes after a tool block starts a new assistant block.
 - An assistant message with empty text draws only its tool blocks.
-- Markdown is parsed again on every chunk. Rendered text of each block is cached by block key, width and fold state, so only the growing block is redone.
+- Markdown is parsed again on every chunk. Rendered text of each block is cached by a fingerprint of the block's content, width and fold state, so only the growing block is redone.
 - Block height comes from `Paragraph::line_count` (ratatui feature `unstable-rendered-line-info`) and is cached the same way.
 
 Scrolling:
@@ -193,9 +193,9 @@ Right side: `↓ new output` when the feed is not following, otherwise `ctx 34.2
 ### `@` files
 
 - Typing `@` at the start of the input or after a space opens the file popup. The text between `@` and the cursor is the query.
-- Files and directories of the tab's workspace are listed with `ignore::WalkBuilder` (respects `.gitignore`, skips hidden files), at most 50 000 entries, paths relative to the workspace, directories with a trailing `/`. The list is rebuilt each time the popup opens. While it builds, the previous list of that workspace is used, or `indexing…` is shown.
+- Files and directories of the tab's workspace are listed with `ignore::WalkBuilder` (respects `.gitignore`, skips hidden files), at most 50 000 entries, paths relative to the workspace, directories with a trailing `/`. The list is rebuilt each time the popup opens. While it builds, the previous list of that workspace is used, or `indexing…` is shown. With no matches the popup shows `no matches`.
 - Matching is `frizbee` with default config (no typos). The best 10 matches are shown, matched characters in bold.
-- Up/Down choose, Enter or Tab replace `@query` with `@path ` (a space follows). Esc closes the popup and keeps the text. A space or deleting the `@` closes it too.
+- Up/Down choose, Enter or Tab replace `@query` with `@path ` (a space follows). With no matches Enter closes the popup and sends the message, Tab does nothing. Esc closes the popup and keeps the text. A space or deleting the `@` closes it too.
 - The path is sent as text. The model reads the file itself if it needs to.
 
 ### `/` commands
@@ -337,11 +337,11 @@ Popups:
 - `main` connects before it touches the terminal. If `daemon::connect` fails, `tosk` prints the error (with the end of `toskd.log` when the daemon exited) to `stderr` and exits with code 1.
 - When the reader hits EOF or a read error, it sends `Disconnected`. `App` then:
   - marks every `Idle`, `Running` and `Opening` tab `Disconnected` and not running, keeps history, preview and input;
-  - turns a `Creating` tab back into `Draft` and puts its text back into the input if the input is empty. If `session/create` had reached `toskd` and only the response was lost, an empty session stays in the database. That is rare and accepted;
+  - turns a `Creating` tab without a session id back into `Draft` and puts its text back into the input if the input is empty. If `session/create` had reached `toskd` and only the response was lost, an empty session stays in the database. That is rare and accepted. A `Creating` tab that already has a session id (create answered, send pending) becomes `Disconnected` and reopens like the others;
   - drops all `pending`; a pending `session/send` flashes `connection lost` and puts the text back into the input if it is empty;
   - returns `Reconnect`.
 - `Reconnect` runs `daemon::connect` in a task, which starts `toskd` again if needed. On failure it waits 1 second and tries again, without a limit. The status row shows `reconnecting…`.
-- On success the loop swaps in the new reader and writer, and `App` sends `session/open` for every `Disconnected` tab, then reloads history as after any open. The `Busy` retry from the picker applies here too, because the old connection's sessions may still be closing in `toskd`.
+- On success the loop swaps in the new reader and writer, and `App` sends `session/open` for every `Disconnected` tab, then reloads history as after any open. Preview items from before the disconnect are dropped by that reload (`upto` is the tab's next preview number when `session/open` was sent). The `Busy` retry from the picker applies here too, because the old connection's sessions may still be closing in `toskd`.
 
 ## Quit
 

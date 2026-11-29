@@ -388,7 +388,9 @@ mod tests {
 
     use crossterm::event::{KeyCode, KeyModifiers};
     use serde_json::{Value, json};
-    use tosk_protocol::rpc::{ClientRequest, CreateParams, ErrorCode, RewindParams, SessionParams};
+    use tosk_protocol::rpc::{
+        ClientRequest, CreateParams, ErrorCode, RewindParams, SendParams, SessionParams,
+    };
     use tosk_protocol::types::{EventKind, ToolCall, ToolResult, ToolStatus};
 
     use super::*;
@@ -509,6 +511,39 @@ mod tests {
         assert!(app.popup().is_some());
         press(&mut app, KeyCode::Backspace);
         assert!(app.popup().is_none());
+    }
+
+    #[test]
+    fn enter_without_file_match_sends() {
+        let mut app = app();
+        app.tab().session = Some(sid(1));
+        app.tab().state = TabState::Idle;
+        typed(&mut app, "see @zzz");
+        app.update(workspace_files(), Instant::now());
+        assert!(files(&app).matches.is_empty());
+        let fx = press(&mut app, KeyCode::Enter);
+        assert!(app.popup().is_none());
+        assert_eq!(
+            requests(&fx),
+            vec![(
+                1,
+                ClientRequest::Send(SendParams {
+                    session_id: sid(1),
+                    text: "see @zzz".into(),
+                })
+            )]
+        );
+    }
+
+    #[test]
+    fn tab_without_file_match_keeps_popup() {
+        let mut app = app();
+        typed(&mut app, "see @zzz");
+        app.update(workspace_files(), Instant::now());
+        let fx = press(&mut app, KeyCode::Tab);
+        assert!(fx.is_empty());
+        assert!(files(&app).matches.is_empty());
+        assert_eq!(text(&app), "see @zzz");
     }
 
     #[test]
